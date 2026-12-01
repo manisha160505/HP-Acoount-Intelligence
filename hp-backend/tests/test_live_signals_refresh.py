@@ -24,7 +24,7 @@ def _load(name):
 fetch = _load("fetch_news")
 load = _load("load_news")
 
-from app.services.extractors.recent_news_signals import GOOGLE_NEWS_TYPE_MAP  # noqa: E402
+from app.services.extractors.recent_news_signals import GOOGLE_NEWS_TYPE_MAP
 
 
 def test_every_topic_has_a_type_the_dashboard_maps_on_purpose():
