@@ -179,10 +179,10 @@ FEATURE_MAPPINGS = {
             {
                 "field_key": "publication_date",
                 "display_name": "Publication Date (distinct from event date)",
-                "purpose": "When the item was found, kept separate from when the event occurred",
+                "purpose": "When the item was published or found, kept separate from when the event occurred",
                 "dataset_key": "news_events",
-                "source_sheet": "news_events",
-                "source_column": "found_at",
+                "source_sheet": "news_events / google_news",
+                "source_column": "found_at, publication_date",
                 "data_type": "DETERMINISTIC"
             },
             {

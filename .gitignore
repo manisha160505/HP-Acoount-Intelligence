@@ -180,3 +180,7 @@ Archive.zip
 project-documentation.zip
 drive-download-*/
 *.xlsm
+
+# Live Signals monthly refresh output (scripts/live_signals/fetch_news.py):
+# per-account news files, raw API responses and run reports.
+live_signals_runs/

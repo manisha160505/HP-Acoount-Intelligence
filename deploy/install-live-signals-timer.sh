@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# One-time setup on the VM: run the Live Signals refresh once a month.
+#
+#     cd ~/hp && deploy/install-live-signals-timer.sh
+#
+# Installs a systemd timer that runs deploy/live-signals-monthly.sh on the 1st
+# of each month at 01:00 UTC (night in the client's Asia-Pacific time zones),
+# as the current user, who must be able to run docker. If the VM was off at
+# that time, the run happens when it starts again (Persistent=true). The
+# script's own lock stops two runs overlapping. Re-running this is harmless.
+#
+#     systemctl list-timers hp-live-signals.timer   # next run
+#     journalctl -u hp-live-signals -f              # what it did
+#     sudo systemctl disable --now hp-live-signals.timer   # turn it off
+#
+# Before the first run, create ~/.hp-live-signals.env (mode 600) with the
+# settings listed at the top of deploy/live-signals-monthly.sh, and add
+# EXA_API_KEY to the backend's .env.
+
+set -euo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+RUN_AS="$(id -un)"
+ENV_FILE="${LIVE_SIGNALS_ENV:-$HOME/.hp-live-signals.env}"
+
+[[ "$RUN_AS" != root ]] || { echo "run as the deploy user, not root"; exit 1; }
+docker info >/dev/null 2>&1 || { echo "$RUN_AS cannot run docker"; exit 1; }
+[[ -f "$ENV_FILE" ]] || { echo "create $ENV_FILE first (see deploy/live-signals-monthly.sh)"; exit 1; }
+[[ "$(stat -c %a "$ENV_FILE")" == 600 ]] || { echo "$ENV_FILE holds passwords: chmod 600 it"; exit 1; }
+grep -q '^EXA_API_KEY=.' "$REPO/.env" || { echo "EXA_API_KEY is missing from $REPO/.env"; exit 1; }
+chmod +x "$REPO/deploy/live-signals-monthly.sh"
+
+sudo tee /etc/systemd/system/hp-live-signals.service >/dev/null <<EOF
+[Unit]
+Description=HP 220 Live Signals monthly news refresh
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+User=$RUN_AS
+Environment=HOME=$HOME
+ExecStart=$REPO/deploy/live-signals-monthly.sh
+# 220 accounts, five at a time, then the dashboard refresh.
+TimeoutStartSec=12h
+EOF
+
+sudo tee /etc/systemd/system/hp-live-signals.timer >/dev/null <<EOF
+[Unit]
+Description=Run the HP 220 Live Signals refresh on the 1st of each month
+
+[Timer]
+OnCalendar=*-*-01 01:00:00 UTC
+Persistent=true
+RandomizedDelaySec=15min
+
+[Install]
+WantedBy=timers.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now hp-live-signals.timer
+systemctl list-timers hp-live-signals.timer --no-pager

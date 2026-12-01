@@ -120,6 +120,10 @@ class Settings(BaseSettings):
     # VERTEX_EMBEDDING_LOCATION. Asian regions only: client documents stay in Asia.
     VERTEX_EMBEDDING_LOCATIONS: str = ""
 
+    # --- Live Signals monthly news refresh (scripts/live_signals) -------------
+    # Exa search, read only by the refresh script; the API never calls Exa.
+    EXA_API_KEY: str = ""
+
     # --- Azure OpenAI (LLM_PROVIDER=openai) ----------------------------------
     OPENAI_API_KEY: str = ""
     OPENAI_ENDPOINT: str = "https://accurix-foundry-resource.cognitiveservices.azure.com/openai/v1/"
