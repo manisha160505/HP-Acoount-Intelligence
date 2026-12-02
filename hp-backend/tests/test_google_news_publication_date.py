@@ -37,7 +37,7 @@ def test_the_earlier_export_without_the_column_still_loads():
 # table; each must reach a category by decision, not by the default (F3).
 def test_refresh_event_types_have_an_explicit_category():
     for event_type, category in {"expansion": "Strategic", "procurement": "Strategic",
-                                 "vendor_change": "Technology", "regulatory": "Security",
+                                 "vendor_change": "Technology", "regulatory": "Strategic",
                                  "esg": "Strategic"}.items():
         assert rns.GOOGLE_NEWS_TYPE_MAP[event_type] == category
         assert _signal(event_type=event_type)["category"] == category

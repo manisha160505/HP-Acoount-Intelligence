@@ -8,6 +8,8 @@
 # as the current user, who must be able to run docker. If the VM was off at
 # that time, the run happens when it starts again (Persistent=true). The
 # script's own lock stops two runs overlapping. Re-running this is harmless.
+# If the job fails before it can send its own report, hp-live-signals-alert
+# sends one from the host (deploy/live-signals-alert.sh, curl only).
 #
 #     systemctl list-timers hp-live-signals.timer   # next run
 #     journalctl -u hp-live-signals -f              # what it did
@@ -28,21 +30,38 @@ docker info >/dev/null 2>&1 || { echo "$RUN_AS cannot run docker"; exit 1; }
 [[ -f "$ENV_FILE" ]] || { echo "create $ENV_FILE first (see deploy/live-signals-monthly.sh)"; exit 1; }
 [[ "$(stat -c %a "$ENV_FILE")" == 600 ]] || { echo "$ENV_FILE holds passwords: chmod 600 it"; exit 1; }
 grep -q '^EXA_API_KEY=.' "$REPO/.env" || { echo "EXA_API_KEY is missing from $REPO/.env"; exit 1; }
-chmod +x "$REPO/deploy/live-signals-monthly.sh"
+chmod +x "$REPO/deploy/live-signals-monthly.sh" "$REPO/deploy/live-signals-alert.sh"
+command -v curl >/dev/null || { echo "curl is needed for the failure alert"; exit 1; }
 
 sudo tee /etc/systemd/system/hp-live-signals.service >/dev/null <<EOF
 [Unit]
 Description=HP 220 Live Signals monthly news refresh
 Wants=network-online.target
 After=network-online.target docker.service
+# Any failure before the job's own report (env file, docker, lock, crash).
+OnFailure=hp-live-signals-alert.service
 
 [Service]
 Type=oneshot
 User=$RUN_AS
 Environment=HOME=$HOME
+# Run files hold client news and backups: readable by the deploy user only.
+UMask=0077
 ExecStart=$REPO/deploy/live-signals-monthly.sh
 # 220 accounts, five at a time, then the dashboard refresh.
 TimeoutStartSec=12h
+EOF
+
+sudo tee /etc/systemd/system/hp-live-signals-alert.service >/dev/null <<EOF
+[Unit]
+Description=Alert: the HP 220 Live Signals monthly job failed
+
+[Service]
+Type=oneshot
+User=$RUN_AS
+Environment=HOME=$HOME
+UMask=0077
+ExecStart=$REPO/deploy/live-signals-alert.sh
 EOF
 
 sudo tee /etc/systemd/system/hp-live-signals.timer >/dev/null <<EOF

@@ -87,7 +87,9 @@ GOOGLE_NEWS_TYPE_MAP = {
     "expansion": "Strategic",
     "procurement": "Strategic",
     "vendor_change": "Technology",
-    "regulatory": "Security",
+    # Not Security: sellers read that as cyber, and these are regulator
+    # approvals and compliance findings (review of 1 Dec 2026).
+    "regulatory": "Strategic",
     "esg": "Strategic",
     "other": "Strategic",
 }

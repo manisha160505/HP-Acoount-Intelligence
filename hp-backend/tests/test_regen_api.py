@@ -366,3 +366,31 @@ def test_a_hidden_parent_is_removed_on_read(env, monkeypatch):
     assert card["status"] == "available"
     assert card["data"]["parent_company"] == ""
     assert card["data"]["parent_companies"] == []
+
+
+def test_replacing_a_news_file_touches_only_this_accounts_file(env):
+    # Review N9: the id names the file to replace, but only within this
+    # account and dataset; another account's file is never marked replaced.
+    client, db, acct = env
+    other = str(ObjectId())
+    theirs = db["account_data_files"].insert_one({
+        "account_id": other, "dataset_key": "google_news", "status": "active",
+        "file_path": "x.csv", "original_filename": "x.csv"}).inserted_id
+    mine = db["account_data_files"].insert_one({
+        "account_id": acct, "dataset_key": "google_news", "status": "active",
+        "file_path": "y.csv", "original_filename": "y.csv"}).inserted_id
+    content = (b"company_name,event_headline,event_url,event_date,event_type\n"
+               b"Acme,Acme opens a plant,https://a.com/x,2026-11-01,expansion\n")
+    def post(replace_id, tag):
+        return client.post("/api/v1/accounts/%s/data" % acct,
+                           data={"dataset_key": "google_news", "file_id_to_replace": str(replace_id)},
+                           files={"file": ("google_news.csv", io.BytesIO(content + tag), "text/csv")})
+    before = db["account_data_files"].count_documents({})
+    resp = post(theirs, b"a")
+    assert resp.status_code == 409, resp.text
+    assert db["account_data_files"].count_documents({}) == before  # nothing stored
+    assert db["account_data_files"].find_one({"_id": theirs})["status"] == "active"
+    assert post(mine, b"b").status_code == 201
+    # The same id again (a repeated rollback): no longer active, so refused.
+    assert post(mine, b"c").status_code == 409
+    assert db["account_data_files"].find_one({"_id": mine})["status"] == "replaced"

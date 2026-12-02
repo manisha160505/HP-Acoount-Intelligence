@@ -51,17 +51,41 @@ def read_rows(path: Path) -> list[dict]:
         return list(csv.DictReader(fh))
 
 
+LOADED = ("loaded", "already loaded")
+
+
+def manifest_of(run_dir: Path, dry_run: bool) -> list[dict]:
+    name = "load_manifest.dryrun.json" if dry_run else "load_manifest.json"
+    return load_json(run_dir / name, [])
+
+
 def run_failed(report: list[dict], manifest: list[dict]) -> list[str]:
     failed = [r["account_slug"] for r in report if str(r.get("error_samples", "")).startswith("FAILED")]
     failed += [m["account_slug"] for m in manifest if str(m.get("result", "")).startswith("FAILED")]
     return sorted(set(failed))
 
 
-def internal_report(run_dir: Path) -> tuple[str, bool]:
+def load_problems(run_dir: Path, dry_run: bool, load_exit: int | None) -> list[str]:
+    """H8: what says the load or the refresh did not work, beyond accounts."""
+    problems = []
+    if load_exit not in (None, 0, 2):
+        problems.append("load exited %s" % load_exit)
+    if not dry_run and load_exit is not None and not (run_dir / "load_manifest.json").exists():
+        problems.append("no load manifest: nothing was loaded")
+    if not dry_run and (run_dir / "load_manifest.json").exists():
+        refresh = load_json(run_dir / "refresh_run.json", {})
+        status = str(refresh.get("status") or "not started").upper()
+        if status not in ("SUCCEEDED", "NOTHING_TO_DO"):
+            problems.append("dashboard refresh %s" % status)
+    return problems
+
+
+def internal_report(run_dir: Path, dry_run: bool = False, load_exit: int | None = None) -> tuple[str, bool]:
     report = load_json(run_dir / "run_report.json", [])
-    manifest = {m["account_slug"]: m for m in load_json(run_dir / "load_manifest.json", [])}
-    refresh = load_json(run_dir / "refresh_run.json", {})
+    manifest = {m["account_slug"]: m for m in manifest_of(run_dir, dry_run)}
+    refresh = load_json(run_dir / ("refresh_preview.json" if dry_run else "refresh_run.json"), {})
     failed = run_failed(report, list(manifest.values()))
+    problems = load_problems(run_dir, dry_run, load_exit)
     total = sum(float(r.get("total_usd") or 0) for r in report)
     lines = [
         "Live Signals monthly refresh - %s" % run_dir.name,
@@ -69,43 +93,57 @@ def internal_report(run_dir: Path) -> tuple[str, bool]:
         "Accounts: %d   failed: %d   capped: %d   news rows: %d   measured cost: USD %.2f" % (
             len(report), len(failed), sum(1 for r in report if r.get("capped") == "yes"),
             sum(int(r.get("rows_written") or 0) for r in report), total),
-        "Dashboard refresh: %s" % (refresh.get("status") or "not started"),
+        "Dashboard refresh: %s" % (refresh.get("status") or ("previewed" if dry_run and refresh else "not started")),
         "",
     ]
+    if dry_run:
+        lines += ["DRY RUN: nothing was uploaded or refreshed.", ""]
+    if problems:
+        lines += ["PROBLEMS: " + "; ".join(problems), ""]
     if failed:
         lines += ["FAILED: " + ", ".join(failed), ""]
-    lines.append("%-45s %5s %5s %7s %6s  %-14s %s" % ("account", "rows", "new", "USD", "capped", "load", "empty topic groups / errors"))
+    lines.append("%-45s %5s %5s %7s %6s  %-14s %-16s %s" % ("account", "rows", "new", "USD", "capped", "load",
+                                                            "history from", "empty topic groups / errors"))
     for r in report:
         m = manifest.get(r["account_slug"], {})
-        lines.append("%-45s %5s %5s %7s %6s  %-14s %s" % (
+        lines.append("%-45s %5s %5s %7s %6s  %-14s %-16s %s" % (
             r["account_slug"][:45], r.get("rows_written", "-"), r.get("kept_new", "-"),
             r.get("total_usd", "-"), r.get("capped", "-"), str(m.get("result", "not loaded"))[:14],
+            str(r.get("history_from", "-"))[:16],
             (r.get("topic_groups_still_empty") or "") + ("  ERR: " + r["error_samples"][:160] if r.get("error_samples") else "")))
-    return "\n".join(lines), bool(failed)
+    return "\n".join(lines), bool(failed or problems)
+
+
+def _safe_url(url: str) -> str:
+    """Only web links reach the client's page (no javascript: or data: URLs)."""
+    url = (url or "").strip()
+    return url if url.lower().startswith(("https://", "http://")) else ""
 
 
 def client_summary(run_dir: Path, per_account: int = 3) -> str:
     report = load_json(run_dir / "run_report.json", [])
+    # Only what actually reached the dashboard: no manifest, nothing loaded (H8).
     manifest = {m["account_slug"]: m for m in load_json(run_dir / "load_manifest.json", [])}
     blocks, refreshed, new_total = [], 0, 0
     for r in report:
         slug = r["account_slug"]
-        if manifest and manifest.get(slug, {}).get("result") != "loaded":
-            continue  # only what actually reached the dashboard
+        if manifest.get(slug, {}).get("result") not in LOADED or manifest[slug].get("rolled_back_at"):
+            continue
         rows = read_rows(run_dir / slug / "google_news.csv")
         if not rows:
             continue
         refreshed += 1
-        new = [x for x in rows if x.get("found_by") != "previous_run"]
+        new = [x for x in rows if x.get("found_by") != "previous_run" and _safe_url(x.get("event_url"))]
         new_total += len(new)
         rank = {t: i for i, t in enumerate(NOTABLE_TYPES)}
-        # Most recent first among the confident ones; the type breaks ties.
+        # Most recent first among the confident ones (undated last); the type breaks ties.
         notable = sorted(new, key=lambda x: (x.get("relevance_confidence") != "High",
+                                             not x.get("event_date"),
                                              "".join(chr(255 - ord(c)) for c in x.get("event_date", "")),
                                              rank.get(x.get("event_type"), 99)))[:per_account]
         if notable:
             items = "".join('<li>%s - <a href="%s">%s</a></li>' % (
-                html.escape(x["event_date"]), html.escape(x["event_url"]), html.escape(x["event_headline"]))
+                html.escape(x["event_date"]), html.escape(_safe_url(x["event_url"]), quote=True), html.escape(x["event_headline"]))
                 for x in notable)
             blocks.append("<h3>%s</h3><p>%d new signal(s)</p><ul>%s</ul>" % (
                 html.escape(r.get("account_name") or slug), len(new), items))
@@ -140,16 +178,21 @@ def main() -> None:
     ap.add_argument("run_dir")
     ap.add_argument("--send", action="store_true", help="send the internal report / alert")
     ap.add_argument("--subject-note", default="", help="e.g. 'fetch failed' from the monthly job")
+    ap.add_argument("--load-exit", type=int, default=None,
+                    help="load_news.py's exit code, from the monthly job: anything but 0 is reported")
+    ap.add_argument("--dry-run", action="store_true", help="the run was a dry run: say so, expect no load")
     args = ap.parse_args()
     run_dir = Path(args.run_dir)
-    text, failed = internal_report(run_dir)
-    failed = failed or bool(args.subject_note)
+    text, failed = internal_report(run_dir, args.dry_run, args.load_exit)
+    failed = failed or bool(args.subject_note) or args.load_exit not in (None, 0)
     (run_dir / "internal_report.txt").write_text(text, encoding="utf-8")
-    (run_dir / "client_summary.html").write_text(client_summary(run_dir), encoding="utf-8")
+    if not args.dry_run:
+        (run_dir / "client_summary.html").write_text(client_summary(run_dir), encoding="utf-8")
     print(text)
     if args.send:
-        subject = "%sHP220 Live Signals refresh %s%s" % ("FAILED - " if failed else "", run_dir.name,
-                                                        (" - " + args.subject_note) if args.subject_note else "")
+        subject = "%s%sHP220 Live Signals refresh %s%s" % (
+            "DRY RUN - " if args.dry_run else "", "FAILED - " if failed else "", run_dir.name,
+            (" - " + args.subject_note) if args.subject_note else "")
         print(send(subject, text))
     sys.exit(2 if failed else 0)
 
