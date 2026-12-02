@@ -4,21 +4,29 @@
 The second half of the monthly refresh. fetch_news.py writes one
 google_news.csv per account; this script, per account:
 
-  1. finds the account on the platform and its active google_news file;
+  1. finds the account on the platform and its active google_news file(s);
   2. checks the new file is not empty or far smaller than the live one (a
      quota or configuration failure upstream must not wipe a year of news);
-  3. backs up the live file itself (its bytes, downloaded from the platform);
-  4. uploads the new file REPLACING the live one (file_id_to_replace) - a plain
-     upload would add a second active file next to the old one;
+  3. backs up every live file itself (its bytes, downloaded from the platform,
+     each kept once and never overwritten);
+  4. records that the upload is about to happen, then uploads the new file
+     REPLACING the live one(s) (file_id_to_replace) - a plain upload would add
+     a second active file next to the old one - and checks one file is left;
   5. records in the account's state file which run is now live: the history
      next month's fetch builds on, and what a rollback goes back to;
-then starts one dashboard refresh for Live Signals and everything downstream
-of it. Uploading alone only marks those sections stale.
+then starts one dashboard refresh for every section that reads the news file
+(Live Signals, the Objection Playbook, opportunity, executive and stakeholder
+sections) and everything downstream of them. Uploading alone only marks those
+sections stale.
 
     load_news.py accounts <run_dir>                 which platform account each slug maps to (reads only)
     load_news.py load     <run_dir> [--dry-run]     load; run again to resume after a crash
     load_news.py refresh  <run_dir>                 start (again) only the dashboard refresh
-    load_news.py rollback <run_dir> [--accounts SLUG ...]
+    load_news.py rollback <run_dir> [--accounts SLUG ...]   run again to finish an interrupted one
+
+Every step can be interrupted and run again: an upload whose answer was lost
+is recognised by its bytes, a backup is never replaced, an interrupted
+rollback picks up where it stopped.
 
 One account failing does not stop the others; the script exits 2 if any did
 (or the refresh did), 1 if the load was refused as a whole, so the monthly job
@@ -48,19 +56,34 @@ import requests
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 DATASET = "google_news"
-REFRESH_FEATURES = ["recent_news_signals"]
 TIMEOUT = 120
 REFRESH_OK = ("SUCCEEDED", "NOTHING_TO_DO")
+
+# The dashboard sections that read the news file directly. Taken from the
+# backend's own section graph when it is importable (the monthly job runs in
+# the backend image); this list, read from that graph on 3 Dec 2026, is the
+# fallback. Everything downstream of them is refreshed as well.
+FALLBACK_NEWS_READERS = ["objection", "opp_core", "news", "stakeholder_talking_points", "exec_core", "tech_recs"]
 
 # H7: an account whose new file has no rows, or fewer than this share of the
 # live file's rows, is not loaded (unless --force) ...
 MIN_ROW_SHARE = 0.5
-# ... and when more than this share of the accounts trip that check, nothing is
-# loaded at all: that is an upstream failure (quota, keys), not news.
+# ... and when more than this share of the run's accounts trip that check,
+# nothing more is loaded: that is an upstream failure (quota, keys), not news.
 MAX_TRIPPED_SHARE = 0.2
+
+# A backend restart (an autodeploy) takes a minute or two: sign-in and
+# connection errors are retried for about this long before giving up.
+RETRY_WAITS = (5, 10, 20, 40, 60, 60)
 
 MANIFEST = "load_manifest.json"
 DRY_MANIFEST = "load_manifest.dryrun.json"  # never mistaken for a real load
+LOADED = ("loaded", "already loaded")
+
+
+class ApiError(RuntimeError):
+    """The platform could not be reached or refused us. An ordinary exception,
+    so one account's failure is that account's, not the whole load's."""
 
 
 def body(r: requests.Response):
@@ -79,6 +102,10 @@ def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def sleep(seconds: float) -> None:
+    time.sleep(seconds)
+
+
 class Api:
     """The platform API as the service user. Signs in again when the token
     lapses (tokens last minutes; a full load takes longer)."""
@@ -88,11 +115,24 @@ class Api:
         self.token, self.signed_in = "", 0.0
 
     def _login(self) -> None:
-        r = requests.post(self.base + "/auth/login", json={"email": self.email, "password": self.password},
-                          timeout=TIMEOUT)
-        if not r.ok:
-            raise SystemExit("Service user sign-in failed: HTTP %s" % r.status_code)
-        self.token, self.signed_in = body(r)["access_token"], time.time()
+        last = ""
+        for wait in (0, *RETRY_WAITS):
+            if wait:
+                sleep(wait)
+            try:
+                r = requests.post(self.base + "/auth/login", json={"email": self.email, "password": self.password},
+                                  timeout=TIMEOUT)
+            except requests.RequestException as exc:
+                last = str(exc)
+                continue
+            if r.status_code in (429, 500, 502, 503, 504):
+                last = "HTTP %s" % r.status_code
+                continue
+            if not r.ok:
+                raise ApiError("service user sign-in refused: HTTP %s" % r.status_code)
+            self.token, self.signed_in = body(r)["access_token"], time.time()
+            return
+        raise ApiError("service user sign-in failed: %s" % last)
 
     def logout(self) -> None:
         """End the session, so each run does not leave one open."""
@@ -109,17 +149,26 @@ class Api:
         upload): the caller decides, after looking at what happened."""
         if not self.token or time.time() - self.signed_in > 600:
             self._login()
-        r = None
-        for attempt in range(3):
-            r = requests.request(method, self.base + path, timeout=TIMEOUT,
-                                 headers={"Authorization": "Bearer " + self.token}, **kw)
-            if r.status_code == 401 and attempt == 0:
-                self._login()
+        r, relogged = None, False
+        for wait in (0, *RETRY_WAITS):
+            if wait:
+                sleep(wait)
+            try:
+                r = requests.request(method, self.base + path, timeout=TIMEOUT,
+                                     headers={"Authorization": "Bearer " + self.token}, **kw)
+            except requests.RequestException as exc:
+                if not retry:
+                    raise ApiError("%s %s: %s" % (method, path, exc)) from exc
                 continue
-            if retry and r.status_code in (429, 502, 503, 504):
-                time.sleep(10 * (attempt + 1))
+            if r.status_code == 401 and not relogged:
+                self._login()
+                relogged = True
+                continue
+            if retry and (r.status_code in (429, 502, 503, 504) or (method == "GET" and r.status_code == 500)):
                 continue
             return r
+        if r is None:
+            raise ApiError("%s %s: the platform could not be reached" % (method, path))
         return r
 
 
@@ -131,7 +180,8 @@ def read_accounts_file(path: Path) -> dict[str, dict]:
 def platform_accounts(api: Api) -> dict[str, str]:
     """Platform account name (upper case) -> id."""
     r = api.call("GET", "/accounts")
-    r.raise_for_status()
+    if not r.ok:
+        raise ApiError("account list: HTTP %s" % r.status_code)
     return {a["name"].strip().upper(): a["id"] for a in body(r)}
 
 
@@ -177,48 +227,63 @@ def match_accounts(slugs: list[str], accounts: dict[str, dict], by_name: dict[st
 
 def active_news_files(api: Api, account_id: str) -> list[dict]:
     r = api.call("GET", "/accounts/%s/data" % account_id, params={"status_filter": "active"})
-    r.raise_for_status()
+    if not r.ok:
+        raise ApiError("file list: HTTP %s" % r.status_code)
     return [f for f in body(r) if f.get("dataset_key") == DATASET]
 
 
-def upload(api: Api, account_id: str, data: bytes, replace_id: str) -> dict:
+def landed(api: Api, account_id: str, digest: str) -> dict | None:
+    """The active file with these exact bytes, if the platform has one."""
+    return next((f for f in active_news_files(api, account_id) if f.get("content_sha256") == digest), None)
+
+
+def upload(api: Api, account_id: str, data: bytes, replace_ids: list[str]) -> dict:
     """Upload bytes (not an open file: a retry of a read file sends nothing).
     An error that may come after the platform stored the file (a timeout, a
-    502/504 while it restarts) is resolved by looking: if a file with these
-    exact bytes is now active, the upload landed."""
+    502/504 while it restarts, or a 409 because the first attempt already
+    replaced the old file) is resolved by looking: if a file with these exact
+    bytes is now active, the upload landed."""
     digest, last = sha256(data), ""
     for attempt in range(3):
         if attempt:
-            time.sleep(15 * attempt)
-            landed = next((f for f in active_news_files(api, account_id) if f.get("content_sha256") == digest), None)
-            if landed:
-                return landed
+            sleep(15 * attempt)
+            done = landed(api, account_id, digest)
+            if done:
+                return done
         try:
             r = api.call("POST", "/accounts/%s/data" % account_id, retry=False,
-                         data={"dataset_key": DATASET, "file_id_to_replace": replace_id or "",
+                         data={"dataset_key": DATASET, "file_id_to_replace": ",".join(replace_ids),
                                "defer_extraction": "true"},
                          files={"file": ("google_news.csv", data, "text/csv")})
-        except requests.RequestException as exc:
+        except ApiError as exc:
             last = str(exc)
             continue
         if r.ok:
             return body(r)
-        if r.status_code in (429, 502, 503, 504):
-            last = "HTTP %s" % r.status_code
+        if r.status_code in (409, 429, 502, 503, 504):
+            last = "HTTP %s %s" % (r.status_code, r.text[:200])
             continue
-        raise RuntimeError("upload failed: HTTP %s %s" % (r.status_code, r.text[:200]))
-    landed = next((f for f in active_news_files(api, account_id) if f.get("content_sha256") == digest), None)
-    if landed:
-        return landed
-    raise RuntimeError("upload failed after 3 attempts: %s" % last)
+        raise ApiError("upload failed: HTTP %s %s" % (r.status_code, r.text[:200]))
+    done = landed(api, account_id, digest)
+    if done:
+        return done
+    raise ApiError("upload failed after 3 attempts: %s" % last)
+
+
+def news_readers() -> list[str]:
+    try:
+        sys.path.insert(0, os.environ.get("LIVE_SIGNALS_BACKEND_SRC", str(REPO / "hp-backend" / "src")))
+        from app.services.regen.graph import DEFAULT
+        return list(DEFAULT.readers_of_dataset(DATASET))
+    except Exception:  # noqa: BLE001 - outside the backend image: the list read from it
+        return list(FALLBACK_NEWS_READERS)
 
 
 def refresh(api: Api, account_ids: list[str], reason: str, dry_run: bool) -> dict:
-    payload = {"accounts": account_ids, "features": REFRESH_FEATURES, "include_downstream": True,
-               "reason": reason}
+    payload = {"accounts": account_ids, "nodes": news_readers(), "include_downstream": True, "reason": reason}
     r = api.call("POST", "/regeneration/preview" if dry_run else "/regeneration", json=payload)
     if not r.ok:
-        raise RuntimeError("refresh failed: HTTP %s %s" % (r.status_code, r.text[:200]))
+        raise ApiError("refresh failed: HTTP %s %s" % (r.status_code, r.text[:200]))
     return body(r)
 
 
@@ -233,7 +298,7 @@ def wait_for(api: Api, run_id: str, limit_min: int) -> dict:
             # runs.py: SUCCEEDED, COMPLETED_WITH_FAILURES, CANCELLED, NOTHING_TO_DO.
             if str(run.get("status", "")).upper() not in ("RUNNING", "PLANNED", ""):
                 return run
-        time.sleep(30)
+        sleep(30)
     return {**run, "status": "TIMED_OUT (still running after %d min)" % limit_min}
 
 
@@ -271,6 +336,29 @@ def count_rows(path: Path) -> int:
         return sum(1 for _ in csv.DictReader(fh))
 
 
+def back_up(api: Api, run_dir: Path, slug: str, account_id: str, f: dict) -> str:
+    """One live file's own bytes, saved once under its file id. An existing
+    backup is never replaced (a rerun after a crash would otherwise save the
+    NEW file as the backup); it is checked against the platform's hash."""
+    path = run_dir / "_backups" / slug / (f["id"] + ".csv")
+    want = f.get("content_sha256") or ""
+    if path.exists():
+        if want and sha256(path.read_bytes()) != want:
+            raise ApiError("the saved backup of %s is not that file; not replacing it" % f["id"])
+        return str(path.relative_to(run_dir))
+    r = api.call("GET", "/accounts/%s/data/download/%s" % (account_id, DATASET), params={"file_id": f["id"]})
+    if not r.ok:
+        raise ApiError("could not back up live file %s (HTTP %s), so a rollback would not be possible; "
+                       "not replacing it" % (f["id"], r.status_code))
+    if want and sha256(r.content) != want:
+        raise ApiError("the downloaded backup of %s is not that file; not replacing it" % f["id"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_bytes(r.content)
+    tmp.replace(path)
+    return str(path.relative_to(run_dir))
+
+
 def cmd_accounts(args, api: Api) -> int:
     """Read only: how every slug of the run maps to a platform account."""
     run_dir = Path(args.run_dir)
@@ -294,111 +382,156 @@ def cmd_load(args, api: Api) -> int:
     slugs = args.accounts or sorted(report)
     found = match_accounts(slugs, accounts, platform_accounts(api), args.allow_name_fallback)
     manifest_name = DRY_MANIFEST if args.dry_run else MANIFEST
-    # Resume: what an earlier, interrupted load of this run already did stays.
+    # Resume: what an earlier, interrupted load of this run did stays known.
     previous = {m["account_slug"]: m for m in read_json(run_dir / manifest_name, [])} if not args.dry_run else {}
     manifest: dict[str, dict] = dict(previous)
 
     def save():
-        write_json(run_dir / manifest_name, list(manifest.values()))
+        if manifest:
+            write_json(run_dir / manifest_name, list(manifest.values()))
+
+    def fail(slug, entry, exc):
+        # An upload that may have landed, or did, keeps that status: it is
+        # what tells a rerun (and a rollback) that this run's file may be
+        # live and where the true backup is. The error is kept beside it.
+        if entry.get("result") in ("uploading", *LOADED):
+            entry["error"] = str(exc)[:300]
+        else:
+            entry["result"] = "FAILED: %s" % exc
+        failed.append(slug)
+        manifest[slug] = entry
+        save()
+        print("  %-45s FAILED: %s" % (slug, exc), flush=True)
 
     # Pass 1, nothing changed yet: what each account would get.
-    plan, failed = [], []
+    plan, failed, loaded_ids = [], [], []
     for slug in slugs:
-        entry = {"account_slug": slug, "at": now_iso()}
         done = previous.get(slug, {})
-        if done.get("result") in ("loaded", "already loaded") and read_state(sdir, slug).get("run") == run_dir.name:
-            entry.update({k: done[k] for k in ("account_id", "new_file_id", "replaced_file_id", "backup",
-                                               "previous_state") if k in done}, result="already loaded")
-            manifest[slug] = entry
-            continue
+        entry = {**done, "account_slug": slug, "at": now_iso()}
         try:
             rep = report.get(slug) or {}
             new_file = run_dir / slug / "google_news.csv"
             if str(rep.get("error_samples", "")).startswith("FAILED") or not new_file.exists():
+                if done.get("result") in ("uploading", *LOADED):
+                    raise RuntimeError("the fetch now reports a failure, but this run's file may be live: "
+                                       "check by hand (roll back if needed)")
                 raise RuntimeError("the fetch failed for this account; the old news stays in place")
+            new_bytes = new_file.read_bytes()
+            entry["new_sha256"] = sha256(new_bytes)
+            if done.get("result") in LOADED and not done.get("rolled_back_at") \
+                    and read_state(sdir, slug).get("run") == run_dir.name:
+                if done.get("new_sha256") == entry["new_sha256"]:
+                    entry["result"] = "already loaded"
+                    manifest[slug] = entry
+                    loaded_ids.append(done["account_id"])
+                    continue
+                entry["reload"] = True  # the file changed since it was loaded (a re-fetch)
             account_id, how = found.get(slug, ("", ""))
             if not account_id:
                 raise RuntimeError("account not matched on the platform%s" % (" (%s)" % how if how else ""))
             entry.update(account_id=account_id, matched_by=how)
             current = active_news_files(api, account_id)
-            if len(current) > 1 and not args.allow_multiple:
-                raise RuntimeError("%d active google_news files; check by hand or pass --allow-multiple"
-                                   % len(current))
+            if done.get("result") == "uploading":
+                # Interrupted after "about to upload": did that upload land?
+                mine = next((f for f in current if f.get("content_sha256") == entry["new_sha256"]), None)
+                if mine:
+                    if len(current) > 1:
+                        raise RuntimeError("the interrupted upload landed but %d files are active; check by hand"
+                                           % len(current))
+                    entry["new_file_id"] = mine["id"]
+                    finish_load(sdir, slug, entry, run_dir)
+                    manifest[slug] = entry
+                    save()
+                    loaded_ids.append(account_id)
+                    print("  %-45s loaded (interrupted upload had landed)" % slug, flush=True)
+                    continue
+                expected = [done["new_file_id"]] if done.get("reload") and done.get("new_file_id") \
+                    else (done.get("replaced_file_ids") or [])
+                if sorted(f["id"] for f in current) != sorted(expected):
+                    raise RuntimeError("the live files changed since the interrupted upload; check by hand")
             rows = count_rows(new_file)
-            live_rows = int(current[0].get("row_count") or 0) if current else 0
-            entry.update(rows=rows, live_rows=live_rows, replaced_file_id=current[0]["id"] if current else "",
-                         replaced_sha256=current[0].get("content_sha256", "") if current else "")
+            live_rows = sum(int(f.get("row_count") or 0) for f in current)
+            entry.update(rows=rows, live_rows=live_rows, live_files=[{"id": f["id"], "sha256": f.get("content_sha256")}
+                                                                    for f in current])
+            if not entry.get("reload"):
+                entry["replaced_file_ids"] = [f["id"] for f in current]
             entry["tripped"] = rows == 0 or (live_rows > 0 and rows < MIN_ROW_SHARE * live_rows)
-            plan.append((slug, new_file, entry))
+            plan.append((slug, new_bytes, current, entry))
         except Exception as exc:  # noqa: BLE001 - one account must not stop the rest
-            entry["result"] = "FAILED: %s" % exc
-            failed.append(slug)
-            manifest[slug] = entry
-            print("  %-45s FAILED: %s" % (slug, exc), flush=True)
+            fail(slug, entry, exc)
 
-    tripped = [e for _, _, e in plan if e["tripped"]]
-    if plan and len(tripped) > MAX_TRIPPED_SHARE * len(plan) and not args.force:
-        for slug, _, entry in plan:
-            entry["result"] = "FAILED: load refused, %d of %d new files are empty or far smaller than the live ones" \
-                              % (len(tripped), len(plan))
-            manifest[slug] = entry
-        save()
-        print("Load REFUSED: %d of %d accounts would lose most of their news. Nothing was changed. "
-              "Check the fetch (quota, keys), or pass --force." % (len(tripped), len(plan)))
-        return 1
+    tripped = [e for _, _, _, e in plan if e["tripped"]]
+    refused = False
+    # The share of the whole run's accounts, so a rerun that only has the few
+    # held-back accounts left is not refused for being "all" of what is left.
+    if len(tripped) > MAX_TRIPPED_SHARE * max(1, len(slugs)) and not args.force:
+        refused = True
+        for slug, _, _, entry in plan:
+            fail(slug, entry, "load refused, %d of %d new files are empty or far smaller than the live ones"
+                 % (len(tripped), len(slugs)))
+        print("Load REFUSED: %d of %d accounts would lose most of their news. Nothing more was loaded. "
+              "Check the fetch (quota, keys), or pass --force." % (len(tripped), len(slugs)))
+        plan = []
 
-    loaded_ids = [m["account_id"] for m in manifest.values() if m.get("result") == "already loaded"]
-    for slug, new_file, entry in plan:
+    for slug, new_bytes, current, entry in plan:
         try:
             if entry["tripped"] and not args.force:
-                raise RuntimeError("new file has %d rows, the live one %d; not replacing it (--force to load anyway)"
+                raise RuntimeError("new file has %d rows, the live one(s) %d; not replacing (--force to load anyway)"
                                    % (entry["rows"], entry["live_rows"]))
-            account_id, replace_id = entry["account_id"], entry["replaced_file_id"]
-            backup = run_dir / "_backups" / slug / "google_news.csv"
-            if replace_id:
-                # The backup is the live file's own bytes, so a rollback restores
-                # exactly what was there, whatever its history.
-                r = api.call("GET", "/accounts/%s/data/download/%s" % (account_id, DATASET))
-                if not r.ok:
-                    raise RuntimeError("could not back up the live file (HTTP %s), so a rollback would not be "
-                                       "possible; not replacing it" % r.status_code)
-                if entry["replaced_sha256"] and sha256(r.content) != entry["replaced_sha256"]:
-                    raise RuntimeError("the downloaded backup is not the live file; not replacing it")
-                if not args.dry_run:
-                    backup.parent.mkdir(parents=True, exist_ok=True)
-                    backup.write_bytes(r.content)
-                entry["backup"] = str(backup.relative_to(run_dir))
+            account_id = entry["account_id"]
+            if not entry.get("reload"):
+                entry["backups"] = [back_up(api, run_dir, slug, account_id, f) for f in current] \
+                    if not args.dry_run else []
+                entry.setdefault("previous_state", read_state(sdir, slug))
             if args.dry_run:
-                entry["result"] = "dry run: would replace %s (%d rows) with %d rows" % (
-                    replace_id or "nothing", entry["live_rows"], entry["rows"])
-            else:
-                new = upload(api, account_id, new_file.read_bytes(), replace_id)
-                entry["new_file_id"] = new.get("id")
-                entry["previous_state"] = read_state(sdir, slug)
-                write_state(sdir, slug, {"run": run_dir.name, "loaded_at": now_iso(), "account_id": account_id,
-                                         "file_id": new.get("id"), "previous": entry["previous_state"]})
-                entry["result"] = "loaded"
-                loaded_ids.append(account_id)
+                entry["result"] = "dry run: would replace %d file(s) (%d rows) with %d rows" % (
+                    len(current), entry["live_rows"], entry["rows"])
+                manifest[slug] = entry
+                print("  %-45s %s" % (slug, entry["result"]), flush=True)
+                continue
+            # Recorded before the upload: a crash from here on is recognised on
+            # the rerun (by the new file's hash) instead of mistaken for a fresh start.
+            entry["result"] = "uploading"
+            manifest[slug] = entry
+            save()
+            new = upload(api, account_id, new_bytes, [f["id"] for f in current])
+            entry["new_file_id"] = new.get("id")
+            left = active_news_files(api, account_id)
+            if [f["id"] for f in left] != [entry["new_file_id"]]:
+                raise ApiError("after the upload %d google_news files are active (expected only the new one)"
+                               % len(left))
+            finish_load(sdir, slug, entry, run_dir)
+            loaded_ids.append(account_id)
+            manifest[slug] = entry
+            save()
             print("  %-45s %s" % (slug, entry["result"]), flush=True)
         except Exception as exc:  # noqa: BLE001 - one account must not stop the rest
-            entry["result"] = "FAILED: %s" % exc
-            failed.append(slug)
-            print("  %-45s FAILED: %s" % (slug, exc), flush=True)
-        manifest[slug] = entry
-        save()
+            fail(slug, entry, exc)
     save()
 
-    ids = loaded_ids or ([e["account_id"] for _, _, e in plan] if args.dry_run else [])
+    ids = loaded_ids or ([e["account_id"] for _, _, _, e in plan] if args.dry_run else [])
     refresh_failed = False
+    # Accounts already loaded are refreshed even when the rest was refused.
     if ids and not args.no_refresh:
-        refresh_failed = not start_refresh(api, run_dir, ids, args.dry_run, args.wait)
+        refresh_failed = not start_refresh(api, run_dir, sorted(set(ids)), args.dry_run, args.wait)
     print("Loaded %d, failed %d%s." % (len(loaded_ids), len(failed), ", refresh FAILED" if refresh_failed else ""))
+    if refused:
+        return 1
     return 2 if failed or refresh_failed else 0
 
 
-def start_refresh(api: Api, run_dir: Path, ids: list[str], dry_run: bool, wait: int) -> bool:
+def finish_load(sdir: Path, slug: str, entry: dict, run_dir: Path) -> None:
+    write_state(sdir, slug, {"run": run_dir.name, "loaded_at": now_iso(), "account_id": entry["account_id"],
+                             "file_id": entry["new_file_id"], "previous": entry.get("previous_state") or {}})
+    entry["result"] = "loaded"
+    entry.pop("rolled_back_at", None)
+    entry.pop("rollback", None)
+
+
+def start_refresh(api: Api, run_dir: Path, ids: list[str], dry_run: bool, wait: int,
+                  name: str = "") -> bool:
     """True when the refresh was started (and, with wait, ended well)."""
-    out = run_dir / ("refresh_preview.json" if dry_run else "refresh_run.json")
+    out = run_dir / (name or ("refresh_preview.json" if dry_run else "refresh_run.json"))
     try:
         run = refresh(api, ids, "Live Signals monthly refresh %s" % run_dir.name, dry_run)
         write_json(out, run)
@@ -420,7 +553,7 @@ def cmd_refresh(args, api: Api) -> int:
     """Only the dashboard refresh, for the accounts this run loaded."""
     run_dir = Path(args.run_dir)
     ids = [m["account_id"] for m in read_json(run_dir / MANIFEST, [])
-           if m.get("result") in ("loaded", "already loaded") and not m.get("rolled_back_at")]
+           if m.get("result") in LOADED and not m.get("rolled_back_at")]
     if not ids:
         print("No loaded accounts in %s." % run_dir)
         return 1
@@ -428,6 +561,14 @@ def cmd_refresh(args, api: Api) -> int:
 
 
 def cmd_rollback(args, api: Api) -> int:
+    """Put back, per account, the file(s) this run replaced.
+
+    Only while this run's file is the account's only live file (rolling back
+    an older run after a newer one loaded would put two files live). The
+    first backup replaces this run's file; any further backups (an account
+    that had several) are added back beside it. An account that had no file
+    before gets this run's file removed. Recorded step by step, so an
+    interrupted rollback is finished by running it again."""
     run_dir = Path(args.run_dir)
     sdir = state_dir(args, run_dir)
     manifest = read_json(run_dir / MANIFEST, [])
@@ -435,41 +576,63 @@ def cmd_rollback(args, api: Api) -> int:
     restored, failed = [], []
     for entry in manifest:
         slug = entry["account_slug"]
-        if (wanted and slug not in wanted) or entry.get("result") not in ("loaded", "already loaded"):
+        if wanted and slug not in wanted:
+            continue
+        if entry.get("result") == "uploading":
+            failed.append(slug)
+            print("  %-45s FAILED: an upload was interrupted; run the load again first" % slug, flush=True)
+            continue
+        if entry.get("result") not in LOADED and not entry.get("rollback"):
             continue
         if entry.get("rolled_back_at"):
             print("  %-45s already rolled back %s" % (slug, entry["rolled_back_at"]))
             continue
         try:
-            # Only while this run's file is still the live one: rolling back an
-            # older run after a newer one loaded would put two files live.
-            active = active_news_files(api, entry["account_id"])
-            if [f["id"] for f in active] != [entry.get("new_file_id")]:
-                live = ", ".join(f["id"] for f in active) or "none"
-                raise RuntimeError("this run's file is no longer the only live google_news file (live: %s); "
-                                   "roll back the newer run first" % live)
-            backup = run_dir / entry.get("backup", "")
-            if not entry.get("backup") or not backup.exists():
-                raise RuntimeError("no backup recorded for this account (it had no live file before)")
+            account_id = entry["account_id"]
+            backups = [run_dir / b for b in entry.get("backups") or []]
+            missing = [b for b in backups if not b.exists()]
+            if missing:
+                raise RuntimeError("backup file(s) missing: %s" % ", ".join(str(b) for b in missing))
+            want = {sha256(b.read_bytes()): b for b in backups}
+            live = active_news_files(api, account_id)
+            live_shas = {f.get("content_sha256") for f in live}
+            mine = entry.get("new_file_id")
             if args.dry_run:
-                print("  %-45s dry run: would restore %s" % (slug, backup))
+                print("  %-45s dry run: would restore %d file(s)" % (slug, len(backups)))
                 continue
-            upload(api, entry["account_id"], backup.read_bytes(), entry["new_file_id"])
+            entry["rollback"] = "started"
+            write_json(run_dir / MANIFEST, manifest)
+            if [f["id"] for f in live] == [mine]:
+                if backups:
+                    first, *rest = list(want.values())
+                    upload(api, account_id, first.read_bytes(), [mine])
+                    for b in rest:
+                        upload(api, account_id, b.read_bytes(), [])
+                else:
+                    r = api.call("DELETE", "/accounts/%s/data/%s" % (account_id, mine))
+                    if not r.ok:
+                        raise ApiError("could not remove this run's file: HTTP %s" % r.status_code)
+            elif live_shas and live_shas <= set(want) and mine not in {f["id"] for f in live}:
+                # An interrupted rollback: the first backup is back; add the rest.
+                for digest, b in want.items():
+                    if digest not in live_shas:
+                        upload(api, account_id, b.read_bytes(), [])
+            elif not (not live and not backups):
+                live_ids = ", ".join(f["id"] for f in live) or "none"
+                raise RuntimeError("this run's file is no longer the only live google_news file (live: %s); "
+                                   "roll back the newer run first" % live_ids)
             entry["rolled_back_at"] = now_iso()
+            entry["rollback"] = "done"
             write_state(sdir, slug, entry.get("previous_state") or {})
-            restored.append(entry["account_id"])
+            restored.append(account_id)
             print("  %-45s restored" % slug, flush=True)
         except Exception as exc:  # noqa: BLE001
             failed.append(slug)
             print("  %-45s FAILED: %s" % (slug, exc), flush=True)
         write_json(run_dir / MANIFEST, manifest)
     if restored and not args.no_refresh:
-        try:
-            refresh(api, restored, "Live Signals rollback of %s" % run_dir.name, False)
-            print("Refresh started for %d restored account(s)." % len(restored))
-        except Exception as exc:  # noqa: BLE001
+        if not start_refresh(api, run_dir, restored, False, args.wait, name="refresh_rollback.json"):
             failed.append("refresh")
-            print("Refresh FAILED: %s" % exc)
     return 2 if failed else 0
 
 
@@ -486,8 +649,6 @@ def main() -> None:
     ap.add_argument("--no-refresh", action="store_true", help="upload only, do not start the refresh")
     ap.add_argument("--wait", type=int, default=0, help="minutes to wait for the refresh to finish")
     ap.add_argument("--force", action="store_true", help="load files the empty/small-file check refused")
-    ap.add_argument("--allow-multiple", action="store_true",
-                    help="replace the newest when an account has several active google_news files")
     ap.add_argument("--allow-name-fallback", action="store_true",
                     help="also match accounts by company name (logged per account)")
     args = ap.parse_args()
@@ -499,6 +660,9 @@ def main() -> None:
     command = {"accounts": cmd_accounts, "load": cmd_load, "refresh": cmd_refresh, "rollback": cmd_rollback}
     try:
         code = command[args.command](args, api)
+    except ApiError as exc:
+        print("FAILED: %s" % exc)
+        code = 1
     finally:
         api.logout()
     sys.exit(code)

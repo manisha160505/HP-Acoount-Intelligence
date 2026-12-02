@@ -9,8 +9,8 @@ repository) and the internal reviews of 1 and 2 Dec 2026.
 
 | Step | Script | What it does |
 |---|---|---|
-| 1 | `scripts/live_signals/fetch_news.py` | Per account: Exa + Google News RSS (English and local language) across the client's 31 topics; company website and Google Search through Gemini for topics still empty; Gemini validation (company, parent/subsidiary, dates from the article text and checked against the link's own date, evidence quoted from the article); a second check of every row against its linked page; link check; merge with the account's history; one row per event (reports at most 7 days apart). A parent and its subsidiaries run together: news mainly about a subsidiary that is one of the 220 is filed on the subsidiary, not the parent, and one article reads the same on every account. USD 2 cap per account; near it, local-language results are left unread before any checking is cut. Writes `<run>/<slug>/google_news.csv`, `dropped.csv`, `report.json`. |
-| 2 | `scripts/live_signals/load_news.py load` | Per account: refuses a file that is empty or under half the live file's rows (and the whole load when more than 20% of accounts trip that); downloads the live `google_news` file as the backup; uploads the new one **replacing** it; records the account's state. Then one dashboard refresh (`recent_news_signals` and everything downstream). Writes `load_manifest.json`. |
+| 1 | `scripts/live_signals/fetch_news.py` | Per account: Exa + Google News RSS (English and local language) across the client's 31 topics; company website and Google Search through Gemini for topics still empty; Gemini validation (company, parent/subsidiary, dates from the article text and checked against the link's own date, evidence quoted from the article); a second check of every row against its linked page; link check; merge with the account's history; one row per event (reports at most 7 days apart). A parent and its subsidiaries run together: news mainly about a subsidiary that is one of the 220 is filed on the subsidiary, not the parent, and one article reads the same on every account. Every kept row is checked again against its live page (Exa contents) for its evidence sentence; a year the article does not state is never taken from search metadata, and a weekday printed with the date must fit. Cuts, closures, cancellations and sales are typed `restructuring`, never growth. USD 2 hard cap per account: searching stops at 60% of it, every paid call (Gemini included) at the cap; what could not be checked is dropped, and a resumed account starts from what it already spent. Writes `<run>/<slug>/google_news.csv`, `dropped.csv`, `report.json`. |
+| 2 | `scripts/live_signals/load_news.py load` | Per account: refuses a file that is empty or under half the live files' rows (and loads nothing more when over 20% of the run's accounts trip that, still refreshing what was loaded); downloads every live `google_news` file as a backup (kept once, never overwritten); records that the upload is about to happen; uploads the new file **replacing** all of them and checks one is left; records the account's state. An upload whose reply was lost is recognised by its hash. Then one dashboard refresh of every section that reads the news file - Live Signals, the Objection Playbook, opportunity, executive, stakeholder and tech-recommendation sections - and everything downstream (more than Live Signals alone, so the refresh costs more; those sections would otherwise run on last month's news). Writes `load_manifest.json`. |
 | 3 | `scripts/live_signals/report.py --send` | `internal_report.txt` (sent to the team; FAILED in the subject if any account, the load or the dashboard refresh failed, DRY RUN for a dry run) and `client_summary.html` (only accounts actually loaded; for the team to forward; no costs or errors). |
 
 `deploy/live-signals-monthly.sh` runs the three in the backend image, as the
@@ -57,13 +57,15 @@ file.
    account are both refused.
 6. `deploy/install-live-signals-timer.sh`, then check `systemctl list-timers hp-live-signals.timer`.
 
-No key or password goes in the repository or in a command-line argument.
+No key, password or webhook URL goes in the repository or in a command-line
+argument. Links are only opened (link check) on public hosts, redirects included.
+An account without a website domain is reported as failed, not left out.
 
 ## Operating it
 
 ```
 LIVE_SIGNALS_DRY_RUN=1 deploy/live-signals-monthly.sh   # fetch + report, load nothing (its own dryrun_ folder)
-deploy/live-signals-monthly.sh                          # a full run now, or resume this month's
+deploy/live-signals-monthly.sh                          # a full run now, resume an unfinished one, or "already done"
 LIVE_SIGNALS_NEW_RUN=1 deploy/live-signals-monthly.sh   # a second, fresh run this month
 LIVE_SIGNALS_REFRESH=run_202612 deploy/live-signals-monthly.sh    # only the dashboard refresh again
 LIVE_SIGNALS_ROLLBACK=run_202612 deploy/live-signals-monthly.sh   # undo a run
@@ -72,15 +74,40 @@ journalctl -u hp-live-signals -f                        # follow the timer's run
 
 **Recovery.** A run that stopped part-way is resumed by running the script
 again in the same month: accounts already fetched are kept (nothing is paid for
-twice) and accounts already loaded are skipped. A run is marked finished
-(`.complete`) only when everything loaded; until then, running it again retries
-just what failed.
+twice; an account that ended with no rows because a service was down is fetched
+again), accounts already loaded are skipped, and an upload interrupted by a crash
+is recognised by its hash. A run is marked finished (`.complete`) only when
+everything loaded; until then, running it again retries just what failed. Once
+finished, running the script again does nothing: a second paid run this month
+needs `LIVE_SIGNALS_NEW_RUN=1`.
 
-**Rollback** restores, per account, the live file that run replaced, and only
-while that run's file is still the account's only live file: roll back the
-newest run first. A second rollback of the same run does nothing.
+**Rollback** restores, per account, the live file(s) that run replaced (an
+account that had none gets the run's file removed), and only while that run's
+file is still the account's only live file: roll back the newest run first. An
+interrupted rollback is finished by running it again; a second rollback of the
+same run does nothing. It refreshes the dashboards again and, with `--wait`,
+waits for that refresh.
 
 Runs are kept in `~/.hp-live-signals/runs/`, readable by the deploy user only.
+
+## What the checks catch (v4 sample, 3 Dec 2026)
+
+- **Old news re-dated:** an agency dateline ("SYDNEY (May 17)") that does not fit
+  the row's date or publication date drops the row; a year the article does
+  not state is never taken from search metadata; a recent page re-reporting an
+  event from an earlier year (a 2022 app launch "going live" on a 2026 page) is
+  flagged by Gemini and dropped only when Google Search confirms it.
+- **Not news:** opinion, interviews, speeches, blogs, advice notices and
+  filing notices; "not due until 2030" / "delayed until" items; sponsorships.
+- **Cuts are not growth:** closures, cancellations, decommissioning,
+  divestments and job losses are typed `restructuring`; a cost saving or a
+  results headline that mentions a reduction is not.
+- **One row per event:** the same evidence sentence, the same large amount
+  (¥1tn = 1 trillion yen = 1兆円) within ten days, near-identical headlines on
+  one topic within a week, or one person's departure within two days.
+
+What remains is judgement on individual articles (low-value items, a group
+story on a subsidiary): about 7% of rows in the v4 sample were borderline.
 
 ## Time and cost
 
@@ -91,8 +118,11 @@ minutes under a full run. Exa calls are limited to 8 in flight at once.
 
 Measured on the sample: about USD 1.12 per account, Japanese accounts about
 USD 1.6, others about USD 0.66, plus the dashboard refresh. The report shows each
-account's cost, whether it hit the USD 2 cap and how many searches the cap
-skipped.
+account's cost, whether searching stopped at USD 1.20 (60% of the cap, the
+rest kept for checking), whether the USD 2 cap itself was reached and how many
+calls the cap skipped. The old-news confirmation through Google Search adds
+about USD 0.2 per account. The v4 sample averaged USD 1.41 per account (about
+USD 310 a month for 220 accounts) before the dashboard refresh.
 
 ## Exit codes
 

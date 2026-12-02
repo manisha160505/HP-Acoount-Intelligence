@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import html
 import json
 import os
@@ -61,7 +62,8 @@ def manifest_of(run_dir: Path, dry_run: bool) -> list[dict]:
 
 def run_failed(report: list[dict], manifest: list[dict]) -> list[str]:
     failed = [r["account_slug"] for r in report if str(r.get("error_samples", "")).startswith("FAILED")]
-    failed += [m["account_slug"] for m in manifest if str(m.get("result", "")).startswith("FAILED")]
+    failed += [m["account_slug"] for m in manifest
+               if str(m.get("result", "")).startswith("FAILED") or m.get("error")]
     return sorted(set(failed))
 
 
@@ -127,9 +129,16 @@ def client_summary(run_dir: Path, per_account: int = 3) -> str:
     blocks, refreshed, new_total = [], 0, 0
     for r in report:
         slug = r["account_slug"]
-        if manifest.get(slug, {}).get("result") not in LOADED or manifest[slug].get("rolled_back_at"):
+        entry = manifest.get(slug, {})
+        if entry.get("result") not in LOADED or entry.get("rolled_back_at") or entry.get("error"):
             continue
-        rows = read_rows(run_dir / slug / "google_news.csv")
+        path = run_dir / slug / "google_news.csv"
+        # Only the file that is live: a re-fetched file whose load failed is
+        # not what the dashboard shows.
+        if entry.get("new_sha256") and path.exists() \
+                and hashlib.sha256(path.read_bytes()).hexdigest() != entry["new_sha256"]:
+            continue
+        rows = read_rows(path)
         if not rows:
             continue
         refreshed += 1

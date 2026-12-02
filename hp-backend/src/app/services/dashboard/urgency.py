@@ -794,7 +794,8 @@ def growth_expansion(social_stats: list, postings: list, news_events: list,
     growth_events = []
     for event in _recent(news_events, scored_on):
         headline = _headline(event)
-        blob = _lower("%s %s" % (headline, event.get("event_type") or ""))
+        label = "" if event.get("_from_google_news") else (event.get("event_type") or "")
+        blob = _lower("%s %s" % (headline, label))
         if not headline or not _any_term(blob, GROWTH_EVENT_TERMS):
             continue
         if _any_term(blob, GROWTH_EVENT_EXCLUSIONS):
@@ -1185,7 +1186,10 @@ def build_urgency_score(account_id: str, scored_on: date | None = None) -> dict:
 
     # The one job selection every feature reads (hp/hiring_jobs.py).
     jobs = hiring_jobs.account_jobs(account_id).jobs
-    news = (_read_dataset_records(account_id, "google_news")
+    # google_news rows are marked: their event_type is a label the monthly
+    # refresh assigns from its topic, not something the article said, so the
+    # growth check reads their headline only (PR review, 3 Dec 2026).
+    news = ([{**r, "_from_google_news": True} for r in _read_dataset_records(account_id, "google_news")]
             + _read_dataset_records(account_id, "news_events"))
     technologies = _tech_names(account_id)
     categories = _hp_categories(account_id, domain)

@@ -78,7 +78,7 @@ in_backend() {
 
 if [[ -n "${LIVE_SIGNALS_ROLLBACK:-}" ]]; then
     log "rolling back $LIVE_SIGNALS_ROLLBACK"
-    in_backend /opt/live_signals/load_news.py rollback "/runs/$LIVE_SIGNALS_ROLLBACK"
+    in_backend /opt/live_signals/load_news.py rollback "/runs/$LIVE_SIGNALS_ROLLBACK" --wait 240
     exit $?
 fi
 if [[ -n "${LIVE_SIGNALS_REFRESH:-}" ]]; then
@@ -88,13 +88,27 @@ if [[ -n "${LIVE_SIGNALS_REFRESH:-}" ]]; then
 fi
 
 DRY="${LIVE_SIGNALS_DRY_RUN:-}"
-NAME="run_$(date -u +%Y%m)"
-[[ -z "$DRY" ]] || NAME="dryrun_$(date -u +%Y%m%d_%H%M)"
+MONTH="run_$(date -u +%Y%m)"
 RESUME=()
-if [[ -d "$RUNS/$NAME" && -z "$DRY" ]]; then
-    if [[ -e "$RUNS/$NAME/.complete" || -n "${LIVE_SIGNALS_NEW_RUN:-}" ]]; then
-        NAME="${NAME}_$(date -u +%d%H%M)"
+if [[ -n "$DRY" ]]; then
+    NAME="dryrun_$(date -u +%Y%m%d_%H%M)"
+elif [[ -n "${LIVE_SIGNALS_NEW_RUN:-}" ]]; then
+    # Asked for: a second, fresh (paid) run this month.
+    NAME="${MONTH}_$(date -u +%d%H%M)"
+else
+    # This month's newest run that has not finished is resumed; if they all
+    # finished, there is nothing to do - a plain rerun must not pay for all
+    # 220 accounts again.
+    # Only the newest run of the month: an older unfinished one must never be
+    # resumed after a newer one, or its older files would go live again.
+    NEWEST="$(ls -1d "$RUNS/$MONTH" "$RUNS/${MONTH}"_* 2>/dev/null | sort | tail -1 || true)"
+    if [[ -z "$NEWEST" ]]; then
+        NAME="$MONTH"
+    elif [[ -e "$NEWEST/.complete" ]]; then
+        log "this month's run is already done; nothing to do (LIVE_SIGNALS_NEW_RUN=1 for a fresh paid run)"
+        exit 0
     else
+        NAME="$(basename "$NEWEST")"
         log "resuming $NAME"
         RESUME=(--resume)
     fi

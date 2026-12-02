@@ -78,10 +78,10 @@ def cand(url, title, text, published, found_by="exa"):
 
 
 LOOP = cand("https://a.com/loop", "ANZ Loop puts cash back into wallets of customers",
-            "ANZ Loop now gives customers cash back automatically on eligible purchases. More text follows here.",
+            "ANZ Loop now gives customers cash back automatically on eligible purchases. Published 30 April 2026.",
             "2026-04-30")
 DUNEDIN = cand("https://b.com/dunedin", "ANZ proposes closing its Dunedin contact centre",
-               "ANZ is considering closing its Dunedin contact centre and moving the jobs. More text here.",
+               "ANZ is considering closing its Dunedin contact centre and moving the jobs. Published 12 May 2026.",
                "2026-05-12")
 
 
@@ -121,7 +121,7 @@ def _one(c, verdict):
 
 def test_a_grounded_first_of_month_date_is_not_used():
     grounded = {**cand("https://news.example.com/story", "ANZ NZ opens an AI hub in Auckland",
-                       "ANZ NZ opened an AI hub in Auckland for its engineers. More text here.", "2026-09-01",
+                       "ANZ NZ opened an AI hub in Auckland for its engineers in 2026. More text here.", "2026-09-01",
                        found_by="google_search_gemini")}
     row, dropped = _one(grounded, {"event_date": "2026-09-01"})
     assert row is None and dropped[0]["reason"].startswith(("placeholder_date", "date_unconfirmed"))
@@ -133,7 +133,7 @@ def test_a_grounded_first_of_month_date_is_not_used():
 
 def test_a_period_end_is_never_the_event_date():
     results = cand("https://a.com/results", "ANZ NZ 2026 half-year results",
-                   "ANZ NZ today reported its result for the half-year to 31 March. More text here.", "2026-05-07")
+                   "ANZ NZ today reported its result for the half-year to 31 March. Published in May 2026.", "2026-05-07")
     row, _ = _one(results, {"event_date": "2026-03-31", "date_precision": "period",
                             "date_stated": "half-year to 31 March"})
     assert row["event_date"] == "2026-05-07" and "half-year" in row["date_note"]
@@ -148,9 +148,9 @@ def test_a_period_end_is_never_the_event_date():
 
 def test_future_and_old_dates_are_dropped():
     row, dropped = _one(LOOP, {"event_date": "2099-01-05"})
-    assert row is None and dropped[0]["reason"].startswith("future_date")
+    assert row is None and dropped[0]["reason"].startswith(("future_date", "date_conflict"))
     old = cand("https://www.ricos.co.jp/en/updates/mazda-ai-cae-accelerate20250318/", "Mazda accelerates CAE with AI",
-               "Mazda uses AI to accelerate CAE simulations across its design teams. More text here.", "2026-08-07")
+               "Mazda uses AI to accelerate CAE simulations across its design teams. More text here, 2026.", "2026-08-07")
     row, dropped = _one(old, {"event_date": "2026-08-07"})
     assert row is None and dropped[0]["reason"].startswith("old_article")
 
@@ -471,3 +471,376 @@ def test_group_news_stays_on_a_subsidiary_only_when_it_names_it():
     out = fetch.keep_group_news_that_covers(acc, [suncorp, nz, knowiq, nz_site], dropped)
     assert out == [nz, nz_site]
     assert {d["reason"] for d in dropped} == {"group_news_not_covering_this_account"} and len(dropped) == 2
+
+
+# --- second PR review (3 Dec 2026) -------------------------------------------
+
+def test_an_impossible_date_is_no_date_and_fails_nothing():
+    # #9: "2026-09-31" used to reach the merge and fail the whole account.
+    assert fetch.iso_date("2026-09-31") == ""
+    assert fetch.iso_date("2026-02-28") == "2026-02-28"
+    row, dropped = _one(LOOP, {"event_date": "2026-09-31"})
+    assert row is not None or dropped  # handled, no exception
+
+
+def test_a_year_the_article_does_not_state_is_not_supplied():
+    # #15: v3 row 31, a 2016 story ("Tuesday, May 17") shown as 17 May 2026.
+    old = cand("https://theedgemalaysia.com/article/anz-cut-about-200-jobs", "ANZ to cut about 200 jobs in Australia",
+               "Tuesday, May 17: ANZ will cut about 200 jobs in Australia as loan growth slows, an email showed.",
+               "2026-11-30")
+    row, dropped = _one(old, {"event_date": "2026-05-17"})
+    assert row is None and dropped[0]["reason"].startswith(("year_not_stated", "weekday_mismatch"))
+    # The year in the text, but the weekday printed with the date does not fit it.
+    dated = {**old, "text": "Tuesday, May 17, 2026: ANZ will cut about 200 jobs in Australia, an email showed."}
+    row, dropped = _one(dated, {"event_date": "2026-05-17"})
+    assert row is None and dropped[0]["reason"].startswith("weekday_mismatch")
+
+
+def test_a_stated_month_outside_the_window_is_old_news():
+    # #10: v3 row 292, a June 2025 event shown at its May 2026 report.
+    kepco = cand("https://media.kepco.co.jp/project/17840975", "Kansai Electric introduces ChatGPT Enterprise",
+                 "2026年5月29日 関西電力は2025年6月にChatGPT Enterpriseを全社導入しました。社内の利用が広がっています。",
+                 "2026-05-29")
+    row, dropped = _one(kepco, {"event_date": "2026-05-29", "date_precision": "month", "date_stated": "2025年6月",
+                                "stated_month": "2025-06"})
+    assert row is None and dropped[0]["reason"].startswith("old_event")
+
+
+def test_cuts_closures_and_cancellations_are_not_growth():
+    # #16: job cuts typed "hiring", cancelled wind projects "expansion".
+    assert fetch.direction_of("growth", "Kansai Electric Power abandons Hokkaido wind power plan") == "reduction"
+    assert fetch.direction_of("neutral", "400 ANZ roles to be impacted; jobs cut") == "reduction"
+    assert fetch.direction_of("growth", "Murata plans about ¥1tn for capacitors") == "growth"
+    row = fetch.to_row({"display_name": "K", "domain": "k.jp"},
+                       {"topic": "capex_growth_investment", "headline": "h", "url": "u", "event_date": "2026-11-26",
+                        "direction": "reduction"})
+    assert row["event_type"] == "restructuring"
+
+
+def test_cfo_and_cto_are_two_articles():
+    # #13: the near-duplicate step removed "names new CTO" as "names new CFO".
+    dropped = []
+    out = fetch.dedupe_candidates([
+        {"url": "https://a.com/cfo", "title": "Mazda Motor names new CFO", "found_by": "exa"},
+        {"url": "https://news.google.com/x", "title": "Mazda Motor names new CTO", "found_by": "google_news_rss"},
+        {"url": "https://news.google.com/y", "title": "Mazda Motor names new CFO - Nikkei", "found_by": "google_news_rss"},
+    ], dropped)
+    assert [c["url"] for c in out] == ["https://a.com/cfo", "https://news.google.com/x"]
+    assert {d["reason"].split(" (")[0] for d in dropped} == {"duplicate"}
+
+
+def test_the_cost_cap_stops_every_paid_call(tmp_path):
+    # #14: searching stops early, checking at the cap; a resumed account
+    # starts from what it already spent.
+    meter = fetch.Meter()
+    meter.cap_usd = 2.0
+    meter.persist(tmp_path / "spend.json")
+    meter.add(exa_usd=1.25)
+    assert meter.over_cap() and not meter.at_hard_cap()
+    meter.add(exa_usd=0.80)
+    assert meter.at_hard_cap()
+
+    class Gem(fetch.Gemini):
+        def __init__(self, meter):
+            self.meter = meter
+    assert Gem(meter).json("s", "u") is None
+    again = fetch.Meter()
+    again.persist(tmp_path / "spend.json")
+    assert again.total_usd() >= 2.0
+
+
+def test_links_to_internal_addresses_are_not_opened():
+    assert not fetch.public_host("http://127.0.0.1/admin")
+    assert not fetch.public_host("http://169.254.169.254/latest/meta-data")
+    assert not fetch.public_host("http://10.0.0.5/")
+    assert not fetch.public_host("file:///etc/passwd")
+    assert fetch.safe_get("http://127.0.0.1/x", {})[1] == "BlockedHost"
+
+
+def test_the_subsidiary_rule_beyond_anz():
+    # #11: same-country groups (Astra / FIF) and short names (ASB).
+    fif = {"display_name": "FEDERAL INTERNATIONAL FINANCE, PT", "country": "ID", "parent_child_role": "Child",
+           "group_members": [("PT ASTRA INTERNATIONAL TBK", "Parent", "ID")]}
+    astra_story = {"belongs_to": "parent_group_wide", "headline": "Astra opens a nickel smelter in Indonesia",
+                   "evidence": "", "text": "Astra International opened a smelter in Indonesia.", "url": "https://x.co.id/a"}
+    fif_story = {"belongs_to": "account", "headline": "FIFGROUP disburses more motorcycle loans",
+                 "evidence": "", "text": "FIFGROUP disbursed more loans in Indonesia.", "url": "https://y.com/b"}
+    out = fetch.keep_group_news_that_covers(fif, [astra_story, fif_story], [], {"english": "FIFGROUP", "local": []})
+    assert out == [fif_story]
+    asb = {"display_name": "ASB BANK LIMITED", "country": "NZ", "parent_child_role": "Child",
+           "group_members": [("COMMONWEALTH BANK OF AUSTRALIA", "Parent", "AU")]}
+    story = {"belongs_to": "account", "headline": "ASB names new CIO", "evidence": "", "text": "ASB named a new CIO.",
+             "url": "https://z.com/c"}
+    assert fetch.keep_group_news_that_covers(asb, [story], [], {"english": "ASB", "local": []}) == [story]
+
+
+def test_news_for_a_subsidiary_not_in_the_run_stays_on_the_parent():
+    # #12: handed over only when the subsidiary takes it.
+    parent = {"acc": {"display_name": "ANZ Group", "account_slug": "P"}, "kept": [], "dropped": [], "shared_in": 0,
+              "handoff": [{"url": "https://a.com/cro", "about_account": "ANZ New Zealand", "headline": "CRO"}]}
+    fetch.share_in_unit([parent])
+    fetch.settle_handoff(parent)
+    assert [k["url"] for k in parent["kept"]] == ["https://a.com/cro"] and parent["handoff_undelivered"] == 1
+
+
+def test_resume_refetches_only_what_did_not_finish(tmp_path):
+    # #8: an account with 0 rows because a service was down, or a half-written
+    # report, is not "finished".
+    good, empty, broken = tmp_path / "g.json", tmp_path / "e.json", tmp_path / "b.json"
+    good.write_text(json.dumps({"rows_written": 12, "errors": 0}))
+    empty.write_text(json.dumps({"rows_written": 0, "errors": 3}))
+    broken.write_text('{"rows_written": 1')
+    assert fetch.finished_report(good) is not None
+    assert fetch.finished_report(empty) is None and fetch.finished_report(broken) is None
+
+
+def test_weak_evidence_does_not_count():
+    assert not fetch.states_something("ANZ NZ appoints new CRO", "ANZ NZ appoints new CRO")
+    assert not fetch.states_something("President: Norio Nakajima", "Murata results")
+    assert fetch.states_something("ANZ Bank New Zealand today announced the appointment of a new chief risk officer.",
+                                  "ANZ NZ appoints new CRO")
+
+
+def test_a_crawl_date_does_not_come_back_through_a_month_only_answer(monkeypatch):
+    # Independent review: a month-only answer took the (suspect) crawl date
+    # as its publication day and showed a December 2025 event as today's news.
+    today = fetch.now().date().isoformat()
+    ev = "Acme said in December 2025 that it would open a new regional headquarters with five hundred staff"
+    c = {"url": "https://example.com/news/acme-hq", "title": "Acme opens regional headquarters in Sydney",
+         "published": today, "found_by": "exa", "publisher": "", "text": ev + " in Sydney. Copyright 2026.",
+         "group_hint": ""}
+    monkeypatch.setattr(fetch, "_judge", lambda *_a: {0: {
+        "keep": True, "event_date": "", "date_precision": "month", "stated_month": "2025-12",
+        "date_stated": "December 2025", "date_basis": "article_text", "topic": "office_workplace_expansion",
+        "evidence": ev + " in Sydney.", "summary": "s", "headline": "h"}})
+    dropped = []
+    assert fetch.validate(FakeGemini(), ACC, [c], "2025-12-03", dropped) == []
+    assert dropped
+
+
+def test_shared_address_space_is_not_public():
+    assert not fetch.public_host("http://100.100.100.200/latest/meta-data")
+
+
+def test_news_handed_to_a_subsidiary_that_finished_earlier_is_not_duplicated(tmp_path):
+    # Resume: the subsidiary finished before the crash and already has the row.
+    child_dir = tmp_path / "C"
+    child_dir.mkdir()
+    (child_dir / "report.json").write_text("{}")
+    (child_dir / "google_news.csv").write_text("event_url,event_headline\nhttps://a.com/cro,CRO\n", encoding="utf-8")
+    parent = {"acc": {"display_name": "ANZ Group", "account_slug": "P", "group_slugs": {"ANZ New Zealand": "C"}},
+              "kept": [], "dropped": [], "shared_in": 0,
+              "handoff": [{"url": "https://a.com/cro", "about_account": "ANZ New Zealand", "headline": "CRO"}]}
+    fetch.settle_handoff(parent, already_has=lambda slug, url: fetch.finished_has(tmp_path, slug, url))
+    assert parent["kept"] == [] and parent["dropped"][0]["reason"] == "moved_to_other_account (C)"
+
+
+def test_an_account_is_written_after_the_accounts_it_hands_rows_to():
+    # P hands to C1, C1 hands to C2: written C2, C1, P.
+    def st(slug, to=()):
+        return {"acc": {"account_slug": slug}, "kept": [], "handoff": [{"_delivered_to": t, "url": "u" + t} for t in to]}
+    p, c1, c2 = st("P", ["C1"]), st("C1", ["C2"]), st("C2")
+    assert [s["acc"]["account_slug"] for s in fetch.handoff_order([p, c1, c2])] == ["C2", "C1", "P"]
+    # Two handing to each other: the first written keeps its rows (not lost).
+    a, b = st("A", ["B"]), st("B", ["A"])
+    b["kept"] = [{"url": "uB", "shared_from": "A"}]
+    order = fetch.handoff_order([a, b])
+    assert [s["acc"]["account_slug"] for s in order] == ["A", "B"]
+    assert a["handoff"][0]["_delivered_to"] == "" and b["kept"] == []
+
+
+def test_the_report_counts_an_error_kept_beside_a_loaded_status(tmp_path):
+    run_dir = _setup(tmp_path, {"A": 30})
+    (run_dir / "load_manifest.json").write_text(json.dumps([
+        {"account_slug": "A", "result": "loaded", "error": "load refused", "new_sha256": "x"}]))
+    (run_dir / "refresh_run.json").write_text(json.dumps({"status": "SUCCEEDED"}))
+    text, failed = report.internal_report(run_dir, load_exit=1)
+    assert failed and "FAILED: A" in text
+    assert "Accounts refreshed: <b>0</b>" in report.client_summary(run_dir)
+
+
+# --- third, whole-pipeline review (3 Dec 2026) ---------------------------------
+
+def test_model_yes_no_given_as_text():
+    assert fetch.as_bool("false") is False and fetch.as_bool("True") is True and fetch.as_bool(None) is None
+    row, dropped = _one(LOOP, {"event_date": "2026-04-30", "keep": "false", "reason": "not_relevant"})
+    assert row is None and dropped[0]["reason"] == "not_relevant"
+
+
+def test_parallel_raw_records_never_fail_an_account(tmp_path, monkeypatch):
+    # Every non-Latin headline's slug is "item": six threads wrote one file.
+    import threading as th
+
+    class R:
+        status_code, ok, content = 200, True, b"{}"
+
+        @staticmethod
+        def json():
+            return {"results": []}
+    monkeypatch.setattr(fetch.requests, "post", lambda *_a, **_kw: R())
+    meter = fetch.Meter()
+    exa = fetch.Exa("k", meter, tmp_path)
+    errors = []
+
+    def go(i):
+        try:
+            for _ in range(20):
+                exa.search("resolve0_item", "マツダ %d" % i, since="2026-01-01")
+        except Exception as exc:
+            errors.append(exc)
+    ts = [th.Thread(target=go, args=(i,)) for i in range(6)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert errors == []
+    assert len({p.name for p in tmp_path.glob("exa_resolve0_item_*.json")}) == 6
+
+
+def test_a_sister_companys_row_does_not_come_back_as_the_subsidiarys():
+    alpha = {"display_name": "ALPHA MOTORS", "account_slug": "A", "country": "JP", "parent_child_role": "Child",
+             "group_members": [("BETA FINANCE", "Child", "JP"), ("GAMMA HOLDINGS", "Parent", "US")],
+             "group_slugs": {}}
+    state = {"acc": alpha, "kept": [], "dropped": [], "names": {"english": "Alpha", "local": []},
+             "handoff": [{"url": "https://x.com/b", "about_account": "BETA FINANCE", "headline": "Beta Finance names new CFO",
+                          "evidence": "", "text": "Beta Finance named a new CFO."}]}
+    fetch.settle_handoff(state)
+    assert state["kept"] == [] and state["dropped"][0]["reason"] == "group_news_not_covering_this_account"
+
+
+def test_at_the_cap_unchecked_pages_are_dropped():
+    meter = fetch.Meter()
+    meter.cap_usd = 1.0
+    meter.add(exa_usd=1.5)
+    exa = fetch.Exa("k", meter, None)
+    dropped = []
+    out = fetch.page_check(exa, [{"url": "https://a.com/x", "headline": "h", "evidence": "e"}], dropped)
+    assert out == [] and dropped[0]["reason"].startswith("skipped_cap")
+
+
+def test_a_year_elsewhere_on_the_page_does_not_count_when_the_article_states_none():
+    c = {"url": "https://a.com/story", "found_by": "exa", "published": ""}
+    text = "ANZ will cut 200 jobs, an email showed on Tuesday, May 17. Copyright 2026 Example News."
+    assert not fetch.year_supported("2026-05-17", text, c, {"year_stated": False})
+    assert fetch.year_supported("2026-05-17", text, c, {"year_stated": True})
+
+
+# --- v4 batch 1 reading (3 Dec 2026) -------------------------------------------
+
+def test_an_agency_dateline_beats_the_sites_own_date():
+    # v4 row: the 2016 "ANZ to cut about 200 jobs" story, page header
+    # "Monday 30 Nov 2026", article "SYDNEY (May 17): ...".
+    text = ("ANZ to cut about 200 jobs in Australia as loan growth slows  Monday 30 Nov 2026  SYDNEY (May 17): "
+            "Australia & New Zealand Banking Group Ltd (ANZ) is getting rid of about 200 jobs in its Australian unit "
+            "as lending growth slows in a subdued economy, a spokesman said in 2026 terms.")
+    story = cand("https://theedgemalaysia.com/article/anz-cut-about-200-jobs", "ANZ to cut about 200 jobs in Australia",
+                 text, "2026-10-30")
+    for answer in ("2026-10-30", "2026-05-17"):
+        row, dropped = _one(story, {"event_date": answer})
+        assert row is None and dropped[0]["reason"].startswith("dateline_conflict"), answer
+    assert fetch.dateline_conflict("2026-03-02", "March 3 (Reuters) - Mazda said") == ""
+    assert fetch.dateline_conflict("2026-09-01", "The results for the period (Mar 31) were strong") == ""
+
+
+def test_one_press_release_on_two_sites_is_one_row():
+    # v4 row: the same "BaseMe" release, dated 28 Apr on one site, 1 Jun on another.
+    ev = "「あたりまえ」を守り、創るをパーパスに掲げる関西電力株式会社が「BaseMe」の導入を開始"
+    items = [{"url": "https://baseme.co.jp/news/x", "headline": "BaseMe", "evidence": ev, "event_date": "2026-06-01",
+              "topic": "technology_adoption_investment"},
+             {"url": "https://prtimes.jp/x", "headline": "BaseMe AI career agent", "evidence": ev,
+              "event_date": "2026-04-28", "topic": "hiring_workforce_expansion"}]
+    out = fetch.collapse_certain(items)
+    assert len(out) == 1 and out[0]["event_date"] == "2026-04-28" and out[0]["supporting_urls"] == "https://baseme.co.jp/news/x"
+
+
+def test_one_amount_in_three_wordings_is_one_event():
+    # v4 rows: Murata's plan as "¥1tn", "1 trillion yen" and "1兆円", one day.
+    items = [{"url": "https://a.com/1", "headline": "Murata plans about ¥1tn for capacitors", "evidence": "x" * 40,
+              "event_date": "2026-11-30"},
+             {"url": "https://b.com/2", "headline": "Approx. 1 trillion yen investment in MLCCs", "evidence": "y" * 40,
+              "event_date": "2026-11-30"},
+             {"url": "https://c.com/3", "headline": "Murata expects 50% of capacitor sales for data centers",
+              "evidence": "村田製作所は30日、成長投資に1兆円を振り向けると発表した。" + "z" * 20, "event_date": "2026-12-01"},
+             {"url": "https://d.com/4", "headline": "Kansai to invest 1 trillion yen in growth", "evidence": "w" * 40,
+              "event_date": "2026-04-30"}]
+    out = fetch.collapse_certain(items)
+    assert sorted(len(o["supporting_urls"].split(" | ")) if o["supporting_urls"] else 0 for o in out) == [0, 2]
+
+
+def test_a_page_title_that_is_only_the_company_name_is_not_the_headline():
+    assert fetch.names_only("The Kansai Electric Power Company, Incorporated", "KANSAI ELECTRIC POWER COMPANY")
+    assert not fetch.names_only("Kansai Electric expands Himeji gas capacity", "KANSAI ELECTRIC POWER COMPANY")
+
+
+def test_search_dates_of_the_last_three_days_are_not_trusted_alone():
+    run = "2026-12-02"
+    assert fetch.metadata_date_suspect({"found_by": "exa", "published": "2026-11-30"}, run)
+    assert not fetch.metadata_date_suspect({"found_by": "exa", "published": "2026-11-28"}, run)
+
+
+def test_a_title_that_does_not_name_the_company_is_not_the_headline():
+    acc = {"display_name": "ANZ HOLDINGS (NEW ZEALAND) LIMITED", "aliases": ["ANZ"]}
+    assert not fetch.names_company("GoodReturns | NZ’s financial adviser news-item centre", acc)
+    assert fetch.names_company("ANZ NZ appoints new Chief Risk Officer", acc)
+
+
+def test_one_persons_departure_reported_twice_is_one_row():
+    items = [{"url": "https://a.com/1", "headline": "ANZ boss Antonia Watson to step down at the end of 2026",
+              "evidence": "a" * 40, "event_date": "2026-06-11", "topic": "executive_leadership_change"},
+             {"url": "https://b.com/2", "headline": "Antonia Watson Exits As ANZ Doubles Down On Appeal",
+              "evidence": "b" * 40, "event_date": "2026-06-12", "topic": "executive_leadership_change"},
+             {"url": "https://c.com/3", "headline": "Antonia Watson to lead NZBA", "evidence": "c" * 40,
+              "event_date": "2026-04-02", "topic": "executive_leadership_change"}]
+    assert len(fetch.collapse_certain(items)) == 2
+
+
+def test_an_opinion_piece_is_dropped_only_when_confirmed():
+    rows = [{**LOOP, "headline": "ANZ CEO says the pension age should rise", "event_date": "2026-04-30", "evidence": "x"}]
+    gem = FakeGemini(checks={LOOP["url"]: {"same_story": True, "news_event": False, "reason": "opinion"}})
+    dropped = []
+    assert fetch.headline_check(gem, ACC, rows, dropped) == [] and dropped[0]["reason"].startswith("not_news")
+
+
+# --- v4 final reading (3 Dec 2026) ---------------------------------------------
+
+def test_cuts_are_closures_and_job_losses_not_cost_savings():
+    cuts = ["400 ANZ roles to be impacted on company restructure, will be shifted offshore",
+            "Hundreds of jobs set to be affected at ANZ NZ",
+            "Kansai Electric Power's Himeji No. 1 Thermal Power Plant to be decommissioned in February 2028",
+            "CIMB Niaga Efisiensi Jumlah Kantor Cabang, Pertahankan Sekitar 300 Kantor Cabang",
+            "Kansai Electric Power abandons wind power generation plan in two Hokkaido towns"]
+    not_cuts = ["Mazda turns net profit of 29.6 billion yen, boosted by reduced tariff impact",
+                "Murata develops AI system for R&D, reducing report creation time from 8 hours to 10 minutes",
+                "Kansai Electric Power acquires 40% stake in 390 MW Polish offshore wind project",
+                "Murata Launches World's Smallest Coaxial Connectors, Cutting PCB Mounting Area"]
+    assert all(fetch.is_cut(h) for h in cuts)
+    assert not any(fetch.is_cut(h) for h in not_cuts)
+    row = fetch.to_row({"display_name": "M", "domain": "m.jp"},
+                       {"topic": "financial_performance", "headline": "Mazda July sales fall 7%", "url": "u",
+                        "event_date": "2026-08-28", "direction": "reduction"})
+    assert row["event_type"] == "earnings"
+
+
+def test_not_until_and_sponsorships_are_not_events():
+    for h in ("Next-gen Mazda CX-30 not due until fiscal year 2030",
+              "Mazda's Major Midsize CX SUV Overhaul Reportedly Delayed Until 2028",
+              "Murata Manufacturing sponsors Japan Pavilion at Expo 2027 Belgrade"):
+        assert fetch.NO_EVENT.search(h), h
+    assert not fetch.NO_EVENT.search("Mazda opens new parts export base")
+
+
+def test_a_sections_page_title_is_not_a_headline():
+    assert fetch.names_only("Mazda USA Newsroom - Vehicles", "MAZDA MOTOR CORPORATION")
+    assert not fetch.names_only("Mazda opens new logistics hub in Hiroshima Port", "MAZDA MOTOR CORPORATION")
+
+
+def test_two_outlets_on_one_breach_are_one_row():
+    items = [{"url": "https://a.com/1", "headline": "Mazda discloses security breach exposing employee and partner data",
+              "evidence": "a" * 40, "event_date": "2026-03-23", "topic": "cybersecurity_security_investment"},
+             {"url": "https://b.com/2", "headline": "Mazda Data Breach Exposes Employee and Partner Records",
+              "evidence": "b" * 40, "event_date": "2026-03-19", "topic": "cybersecurity_security_investment"},
+             {"url": "https://c.com/3", "headline": "Murata Introduces New Series of Isolated DC-DC Converters",
+              "evidence": "c" * 40, "event_date": "2026-11-16", "topic": "product_service_launch"},
+             {"url": "https://d.com/4", "headline": "Murata Introduces SCI36LT Intelligent IMU",
+              "evidence": "d" * 40, "event_date": "2026-11-13", "topic": "product_service_launch"}]
+    assert len(fetch.collapse_certain(items)) == 3

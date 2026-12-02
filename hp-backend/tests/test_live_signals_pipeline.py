@@ -1,0 +1,182 @@
+"""The whole fetch pipeline end to end - main() for a parent and its
+subsidiary - with only the outside services faked: Exa, Google News RSS,
+Gemini, page fetches and link checks. Nothing inside the pipeline is stubbed.
+
+Why: every earlier test replaced the step under test's neighbours, and an
+infinite loop in the merge step (a list grown while being iterated, 3 Dec
+2026) passed all of them and hung the v4 sample run.
+
+Run: python -m pytest tests/test_live_signals_pipeline.py -v
+"""
+
+import csv
+import importlib.util
+import json
+import os
+import sys
+import threading
+from datetime import timedelta
+from typing import ClassVar
+
+HERE = os.path.dirname(__file__)
+SCRIPTS = os.path.join(HERE, "..", "..", "scripts", "live_signals")
+sys.path.insert(0, os.path.join(HERE, "..", "src"))
+sys.path.insert(0, SCRIPTS)
+spec = importlib.util.spec_from_file_location("fetch_news_e2e", os.path.join(SCRIPTS, "fetch_news.py"))
+fetch = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fetch)
+
+TODAY = fetch.now().date()
+
+
+def day(n):
+    return (TODAY - timedelta(days=n)).isoformat()
+
+
+def article(url, title, sentence, days_ago):
+    d = day(days_ago)
+    return {"url": url, "title": title, "published": d, "publisher": fetch.host(url),
+            "text": ("%s. %s More details followed in the announcement made on %s by the company. " % (sentence, title, d))
+            + "The company said the decision follows a review of its operations and its plans for the coming year, "
+              "and that further information would be shared with customers and staff in the weeks ahead."}
+
+
+# What the searches find. ANZ Group's results include the NZ subsidiary's own
+# news (to be handed over), two reports of one event (to be merged), a job
+# cut (not growth) and more reports than one merge batch holds.
+PARENT = [article("https://news.example.com/anz-nz-cro", "ANZ NZ appoints new chief risk officer",
+                  "ANZ Bank New Zealand today appointed Jane Doe as its new chief risk officer for the bank", 20),
+          article("https://news.example.com/anz-ai-hub", "ANZ opens new AI engineering hub in Melbourne",
+                  "ANZ today opened a new AI engineering hub in Melbourne that will employ three hundred staff", 40),
+          article("https://other.example.org/anz-ai-hub-2", "ANZ launches Melbourne AI engineering hub",
+                  "ANZ has launched a Melbourne AI engineering hub that will employ three hundred engineers", 39),
+          article("https://news.example.com/anz-cuts", "ANZ to cut 200 jobs in its Australian retail bank",
+                  "ANZ will cut about 200 jobs in its Australian retail bank as loan growth slows this year", 60)]
+PARENT += [article("https://bulk.example.com/anz-%d" % i, "ANZ signs technology partnership number %d" % i,
+                   "ANZ today signed technology partnership number %d with a local software company" % i, 70 + i)
+           for i in range(45)]
+CHILD = [article("https://www.nzherald.co.nz/anz-branch", "ANZ opens new branch in Hamilton",
+                 "ANZ today opened a new branch in Hamilton to serve local business customers in the region", 30),
+         article("https://news.example.com/anz-worldline", "ANZ buys Worldline Australia stake",
+                 "ANZ has agreed to acquire a majority stake in Worldline Australia, the payments business", 50)]
+PAGES = {fetch.norm_url(a["url"]): a["text"] for a in PARENT + CHILD}
+
+
+class FakeGemini:
+    calls: ClassVar[dict] = {}
+
+    def __init__(self, meter):
+        self.meter = meter
+
+    def json(self, system, user):
+        kind = next((k for k, s in (("names", "You give the names"), ("triage", fetch.TRIAGE_SYSTEM[:40]),
+                                    ("validate", fetch.VALIDATE_SYSTEM[:40]), ("evidence", fetch.EVIDENCE_SYSTEM[:40]),
+                                    ("check", fetch.CHECK_SYSTEM[:40]), ("merge", fetch.MERGE_SYSTEM[:40]),
+                                    ("screen", fetch.OLD_SCREEN_SYSTEM[:40]))
+                     if system.startswith(s)), "?")
+        FakeGemini.calls[kind] = FakeGemini.calls.get(kind, 0) + 1
+        if kind == "names":
+            return {"english_name": "ANZ", "local_names": []}
+        items = json.loads(user[user.index("["):])
+        if kind == "screen":
+            return {"items": [{"n": it["n"], "url": it["url"], "re_report_of_year": ""} for it in items]}
+        if kind == "triage":
+            return {"keep": [it["n"] for it in items], "reject": {}}
+        if kind == "merge":
+            # Same event: the two AI-hub reports, by their wording.
+            hub = [it["id"] for it in items if "AI engineering hub" in it["headline"]]
+            return {"groups": [hub] if len(hub) > 1 else []}
+        if kind == "check":
+            return {"items": [{"n": it["n"], "url": it["url"], "same_story": True, "article_event_date": ""}
+                              for it in items]}
+        if kind == "evidence":
+            return {"items": [{"n": it["n"], "url": it["url"], "evidence": it["article_text"].split(". ")[0] + "."}
+                              for it in items]}
+        out = []
+        for it in items:
+            head = it["headline"]
+            about = "ANZ HOLDINGS (NEW ZEALAND) LIMITED" if "ANZ NZ" in head else ""
+            topic = ("executive_leadership_change" if "officer" in head else
+                     "hiring_workforce_expansion" if "jobs" in head else
+                     "m_a_joint_ventures" if "stake" in head else
+                     "strategic_technology_partnerships" if "partnership" in head else "office_workplace_expansion")
+            out.append({"n": it["n"], "url": it["url"], "keep": True, "belongs_to": "subsidiary" if about else "account",
+                        "about_account": about, "topic": topic, "event_date": it["published_metadata_may_be_wrong"],
+                        "date_basis": "article_text", "date_precision": "day", "year_stated": True,
+                        "direction": "neutral", "headline": head, "summary": "s", "confidence": "High",
+                        "evidence": it["article_text"].split(". ")[0] + "."})
+        return {"items": out}
+
+    def grounded(self, prompt):
+        return "", [], []
+
+
+def test_the_whole_pipeline_for_a_parent_and_its_subsidiary(tmp_path, monkeypatch):
+    accounts = tmp_path / "accounts.csv"
+    with accounts.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=["account_slug", "account_name", "domain", "country",
+                                           "parent_child_group", "parent_child_role"])
+        w.writeheader()
+        w.writerow({"account_slug": "ANZ_GROUP", "account_name": "AUSTRALIA AND NEW ZEALAND BANKING GROUP LTD",
+                    "domain": "anz.com.au", "country": "AU", "parent_child_group": "ANZ Group",
+                    "parent_child_role": "Parent"})
+        w.writerow({"account_slug": "ANZ_NZ", "account_name": "ANZ HOLDINGS (NEW ZEALAND) LIMITED",
+                    "domain": "anz.co.nz", "country": "NZ", "parent_child_group": "ANZ Group",
+                    "parent_child_role": "Child"})
+
+    def search(self, name, query, **_kw):
+        if name.startswith(("resolve", "site_")):
+            return []
+        return [dict(a) for a in (PARENT if "AUSTRALIA" in query else CHILD)]
+    monkeypatch.setattr(fetch.Exa, "search", search)
+    monkeypatch.setattr(fetch.Exa, "contents", lambda _self, urls: {fetch.norm_url(u): PAGES.get(fetch.norm_url(u), "")
+                                                                   for u in urls})
+    monkeypatch.setattr(fetch, "google_news_rss", lambda *_a, **_kw: [])
+    monkeypatch.setattr(fetch, "check_link", lambda _url: "ok")
+    monkeypatch.setattr(fetch, "Gemini", FakeGemini)
+    from app.config.settings import settings
+    monkeypatch.setattr(settings, "EXA_API_KEY", "test")
+    out = tmp_path / "run"
+    monkeypatch.setattr(sys, "argv", ["fetch_news.py", "--all", "--accounts-file", str(accounts), "--out", str(out),
+                                      "--skip-fallback", "--workers", "2"])
+    FakeGemini.calls = {}
+    errors = []
+
+    def go():
+        try:
+            fetch.main()
+        except BaseException as exc:
+            errors.append(exc)
+    t = threading.Thread(target=go, daemon=True)
+    t.start()
+    t.join(timeout=120)
+    assert not t.is_alive(), "the pipeline did not finish (a loop?)"
+    assert not errors or (isinstance(errors[0], SystemExit) and errors[0].code in (0, None)), errors
+
+    def rows(slug):
+        with (out / slug / "google_news.csv").open(encoding="utf-8-sig") as fh:
+            return list(csv.DictReader(fh))
+    group, nz = rows("ANZ_GROUP"), rows("ANZ_NZ")
+    reports = {r["account_slug"]: r for r in json.loads((out / "run_report.json").read_text(encoding="utf-8"))}
+    assert set(reports) == {"ANZ_GROUP", "ANZ_NZ"}
+    assert not any(str(r.get("error_samples", "")).startswith("FAILED") for r in reports.values())
+    assert FakeGemini.calls.get("merge", 0) >= 2          # the real merge ran, over several batches
+    group_urls = {r["event_url"] for r in group}
+    # Handed over: NZ's own appointment is on NZ, not on the parent.
+    assert "https://news.example.com/anz-nz-cro" not in group_urls
+    assert "https://news.example.com/anz-nz-cro" in {r["event_url"] for r in nz}
+    # Merged: two reports of the AI hub are one row, the other a supporting link.
+    hub = [r for r in group if "AI engineering hub" in r["event_headline"] or "AI hub" in r["event_headline"]]
+    assert len(hub) == 1 and hub[0]["supporting_urls"]
+    # Not merged: the 45 separate partnerships stay 45 rows.
+    assert sum(1 for r in group if "partnership number" in r["event_headline"]) == 45
+    # A job cut is not growth.
+    cut = next(r for r in group if "cut 200 jobs" in r["event_headline"])
+    assert cut["event_type"] == "restructuring"
+    # Group news that never names New Zealand stays off the subsidiary.
+    assert "https://news.example.com/anz-worldline" not in {r["event_url"] for r in nz}
+    assert "https://www.nzherald.co.nz/anz-branch" in {r["event_url"] for r in nz}
+    # Every row's evidence is on its page.
+    for r in group + nz:
+        assert fetch.is_verbatim(r["news_announcements"], PAGES[fetch.norm_url(r["event_url"])])
+        assert r["page_check"] == "evidence on page"

@@ -181,8 +181,7 @@ def test_subsidiary_news_found_on_the_parent_reaches_the_subsidiary():
                   "event_date": "2026-10-01", "topic": "funding_financing", "headline": "G"}
     dropped = []
     p_kept, p_handoff = fetch.split_other_accounts(parent_acc, [cro, shared], dropped)
-    assert p_kept == [shared] and p_handoff == [cro]
-    assert dropped[0]["reason"].startswith("belongs_to_other_account")
+    assert p_kept == [shared] and p_handoff == [cro] and dropped == []
     # The subsidiary's own check kept the group news: it stays (its parent is
     # not "another account" for this rule).
     c_kept, c_handoff = fetch.split_other_accounts(
@@ -190,8 +189,12 @@ def test_subsidiary_news_found_on_the_parent_reaches_the_subsidiary():
     assert len(c_kept) == 2 and c_handoff == []
     parent = {"acc": parent_acc, "kept": p_kept, "handoff": p_handoff, "shared_in": 0}
     child = {"acc": child_acc, "kept": c_kept, "handoff": c_handoff, "shared_in": 0}
+    parent["dropped"], child["dropped"] = [], []
     fetch.share_in_unit([parent, child])
+    for st in (parent, child):
+        fetch.settle_handoff(st)
     assert child["shared_in"] == 1
+    assert parent["dropped"][0]["reason"].startswith("moved_to_other_account")
     assert next(k for k in child["kept"] if k["url"] == "https://a.com/cro")["belongs_to"] == "account"
     assert not any(k["url"] == "https://a.com/cro" for k in parent["kept"])
     same = next(k for k in child["kept"] if k["url"] == "https://a.com/x")

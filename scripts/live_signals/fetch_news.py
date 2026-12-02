@@ -55,6 +55,9 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
+import ipaddress
+import socket
 import difflib
 import json
 import os
@@ -64,9 +67,9 @@ import time
 import threading
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import quote_plus, urlsplit, urlunsplit
+from urllib.parse import quote_plus, urljoin, urlsplit, urlunsplit
 
 import requests
 
@@ -92,7 +95,7 @@ OUT_COLUMNS = [
     "event_headline", "event_url", "event_date", "event_type", "signal_categories",
     "matched_keywords", "event_summary", "source_publisher", "relevance_confidence",
     "coverage_depth_events_per_account_last_12mo",
-    "publication_date", "supporting_urls", "belongs_to", "link_status", "found_by", "date_note",
+    "publication_date", "supporting_urls", "belongs_to", "link_status", "found_by", "date_note", "page_check",
 ]
 
 # Social posts are not news sources (review N11): a post is the company's own
@@ -196,10 +199,16 @@ ENGLISH_EDITIONS = {
 # List prices for the run report (USD). Exa reports its own cost per call.
 GEMINI_IN_PER_M = 0.30
 GEMINI_OUT_PER_M = 2.50
+# Not available to this project (Vertex 404, 3 Dec 2026); priced for when it is.
+PRO_IN_PER_M = 1.25
+PRO_OUT_PER_M = 10.0
 GROUNDED_PER_1K = 35.0
 
 # Decided 1 Dec 2026: at most USD 2 per account per run (see Meter.over_cap).
 COST_CAP_USD = 2.0
+
+# Searching stops at this share of the cap; the rest is kept for checking (#14).
+SEARCH_SHARE = 0.6
 
 # Reports of one event are this close in event date, at most (review N2).
 MERGE_MAX_DAYS = 7
@@ -232,6 +241,19 @@ def slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")[:80] or "item"
 
 
+def as_bool(value) -> bool | None:
+    """A model's yes/no: true/false, or the strings "true"/"false"/"yes"/"no"
+    (JSON mode sometimes quotes them). None when it is neither."""
+    if isinstance(value, bool):
+        return value
+    text = str(value or "").strip().lower()
+    if text in ("true", "yes", "1"):
+        return True
+    if text in ("false", "no", "0"):
+        return False
+    return None
+
+
 def iso_date(value) -> str:
     """YYYY-MM-DD from the date shapes the sources use, else ""."""
     text = clean(value)
@@ -252,7 +274,14 @@ def iso_date(value) -> str:
         except ValueError:
             pass
     m = re.match(r"(\d{4}-\d{2}-\d{2})", text)
-    return m.group(1) if m else ""
+    if not m:
+        return ""
+    # A real calendar date only: "2026-09-31" from a model is no date (#9;
+    # it used to reach the merge and fail the whole account).
+    try:
+        return date.fromisoformat(m.group(1)).isoformat()
+    except ValueError:
+        return ""
 
 
 _TRACKING = re.compile(r"^(utm_|fbclid|gclid|ocid|cmpid|ref$|source$|src$)", re.I)
@@ -329,6 +358,157 @@ _MONTHS = ["january", "february", "march", "april", "may", "june", "july", "augu
            "september", "october", "november", "december"]
 
 
+def stated_month(month: str, wording: str) -> str:
+    """YYYY-MM of a month the article states ("2026-06", "June 2025",
+    "2025年6月"), or ""."""
+    for text in (month, wording):
+        text = (text or "").lower()
+        m = re.search(r"(20\d{2})[-/年.]\s*(\d{1,2})", text)
+        if m and 1 <= int(m.group(2)) <= 12:
+            return "%s-%02d" % (m.group(1), int(m.group(2)))
+        for i, name in enumerate(_MONTHS):
+            m = re.search(r"\b(?:%s|%s)\b\.?\s*(20\d{2})" % (name, name[:3]), text)
+            if m:
+                return "%s-%02d" % (m.group(1), i + 1)
+    return ""
+
+
+_WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+_JP_WEEKDAYS = "月火水木金土日"
+
+
+def year_supported(event_date: str, text: str, c: dict, v: dict) -> bool:
+    """The event's year comes from the article text, the link, or a publisher
+    feed - never from search metadata alone (#15)."""
+    year = event_date[:4]
+    if re.search(r"(?<!\d)%s(?!\d)" % year, text or "") and as_bool(v.get("year_stated")) is not False:
+        return True
+    link_day, _ = url_date(c.get("url", ""))
+    if link_day[:4] == year:
+        return True
+    if (c.get("found_by") or "").startswith("google_news") and (c.get("published") or "")[:4] == year:
+        return True
+    return False
+
+
+_MON = "(?i:(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?)"
+# "SYDNEY (May 17)": an upper-case city, then the day in brackets;
+# "May 17 (Reuters)": the day, then the agency.
+_DATELINES = [re.compile(r"\b[A-Z][A-Z .'-]{1,30}\s*\(\s*%s\s+(\d{1,2})\s*\)" % _MON),
+              re.compile(r"\b%s\s+(\d{1,2})\s*\((?i:reuters|bloomberg|afp|ap|dow jones|xinhua)\)" % _MON)]
+
+
+def dateline_conflict(event_date: str, text: str) -> str:
+    """A news-agency dateline at the top of the article ("SYDNEY (May 17)",
+    "May 17 (Reuters)") naming a day more than two days from the given date,
+    as "May 17"; "" when there is none or it fits. Checked against the event
+    date and the publication date: an agency story appears within a day or
+    two of its dateline, so a page "published" months later is a re-post of
+    an older story whose year the page does not give."""
+    head = (text or "")[:600]
+    d = date.fromisoformat(event_date)
+    for pat in _DATELINES:
+        m = pat.search(head)
+        if not m:
+            continue
+        month = next(i for i, name in enumerate(_MONTHS) if name.startswith(m.group(1).lower()[:3])) + 1
+        day = int(m.group(2))
+        best = None
+        for year in (d.year - 1, d.year, d.year + 1):
+            try:
+                gap = abs((date(year, month, day) - d).days)
+            except ValueError:
+                continue
+            best = gap if best is None else min(best, gap)
+        if best is not None and best > 2:
+            return m.group(0).strip()[:40]
+        return ""
+    return ""
+
+
+def weekday_conflict(event_date: str, text: str) -> str:
+    """A weekday the article prints next to the event's day and month that
+    does not fit the year given (#15: "Tuesday, May 17" is 2016, not 2026)."""
+    d = date.fromisoformat(event_date)
+    month = _MONTHS[d.month - 1]
+    names = "(?:%s|%s)" % (month, month[:3])
+    low = (text or "").lower()
+    pats = [r"\b(%s)\b,?\s+(?:the\s+)?0?%d(?:st|nd|rd|th)?\s+(?:of\s+)?%s\b" % ("|".join(_WEEKDAYS), d.day, names),
+            r"\b(%s)\b,?\s+%s\.?\s+0?%d(?:st|nd|rd|th)?\b" % ("|".join(_WEEKDAYS), names, d.day)]
+    for pat in pats:
+        for m in re.finditer(pat, low):
+            if m.group(1) != _WEEKDAYS[d.weekday()]:
+                return m.group(1)
+    m = re.search(r"%d月%d日[（(]([%s])[）)]" % (d.month, d.day, _JP_WEEKDAYS), text or "")
+    if m and m.group(1) != _JP_WEEKDAYS[d.weekday()]:
+        return m.group(1)
+    return ""
+
+
+# v4 reading: "reduce"/"cut" alone also matched cost savings ("reducing
+# report time", "reduced tariff impact", "cutting PCB area"). A cut is now
+# either a word that always means one (close, cancel, decommission, divest,
+# layoffs ...) or "cut/reduce/fewer" next to jobs, branches, plants or
+# capacity. English, Japanese, Indonesian/Malay.
+_STRONG_CUT = re.compile(
+    r"\b(clos(e|es|ed|ing|ure|ures)|shut(s|ting)?\s*down|shuts|cancel\w*|abandon\w*|scrap(s|ped|ping)?|"
+    r"withdraw(s|n|al|ing)?|divest\w*|layoffs?|lay(s|ing)?\s+off|laid off|redundanc\w*|retrench\w*|"
+    r"decommission\w*|wind(s|ing)?\s+down|stake sale|unit sale|sale of (its|a|the) \w+ (unit|business|stake|division)|"
+    r"tutup|menutup|penutupan|phk|pemutusan hubungan kerja|pangkas \w*\s*(karyawan|pegawai|cabang|kantor))\b"
+    r"|撤退|中止|閉鎖|売却|廃止|閉店|撤収|人員削減|希望退職|事業縮小", re.IGNORECASE)
+_WEAK_CUT = re.compile(r"\b(cut(s|ting)?|reduc\w*|fewer|shrink\w*|downsiz\w*|trim(s|med|ming)?|slash\w*|"
+                       r"efisiensi|kurangi|mengurangi|berkurang)\b|削減|縮小|減らす|集約", re.IGNORECASE)
+_CUT_OBJECT = re.compile(r"\b(jobs?|roles?|staff|employees?|workers?|workforce|headcount|positions?|branch(es)?|"
+                         r"stores?|outlets?|offices?|plants?|factor(y|ies)|sites?|capacity|production|operations|"
+                         r"dealers?|dealerships?|cabang|kantor|karyawan|pegawai|gerai|atm)\b"
+                         r"|人員|社員|従業員|店舗|拠点|工場|生産|販売網|店", re.IGNORECASE)
+
+
+NO_EVENT = re.compile(r"\bnot (due|coming|launching|expected|arriving|planned)\b[^.]{0,30}\b(until|before)\b|"
+                      r"\b(delayed|pushed back|postponed) (until|to|into) (fy|fiscal|20\d\d)|\bno successor\b|"
+                      r"\bsponsor(s|ed|ing|ship)?\b", re.IGNORECASE)
+
+
+# Job losses said without a cut word: "400 ANZ roles to be impacted on company
+# restructure, will be shifted offshore", "hundreds of jobs set to be affected".
+_JOB_LOSS = re.compile(r"\b(restructur\w*|offshoring|offshored)\b|\b(shift\w*|mov\w*|send\w*|sent)\b[^.]{0,20}\boffshore\b|"
+                       r"\b(jobs?|roles?|positions?|staff|employees|workers)\b[^.]{0,40}\b(affected|impacted|at risk|"
+                       r"lost|axed|slashed|shed|to go|will go|eliminated|made redundant)\b|"
+                       r"\b(shed\w*|ax(e|es|ed|ing)|slash\w*)\b[^.]{0,30}\b(jobs?|roles?|staff|positions?)\b",
+                       re.IGNORECASE)
+
+
+def is_cut(headline: str) -> bool:
+    text = headline or ""
+    if _STRONG_CUT.search(text) or _JOB_LOSS.search(text):
+        return True
+    for m in _WEAK_CUT.finditer(text):
+        window = text[max(0, m.start() - 60):m.end() + 60]
+        if _CUT_OBJECT.search(window):
+            return True
+    return False
+
+
+def direction_of(said: str, *headlines: str) -> str:
+    """growth / reduction / neutral, from the headline (#16): job cuts,
+    closures, cancellations, decommissioning, divestments are "reduction"
+    whatever topic the model chose; a cost saving or a smaller part is not."""
+    if any(is_cut(h) for h in headlines):
+        return "reduction"
+    return "growth" if said == "growth" else "neutral"
+
+
+def states_something(evidence: str, title: str) -> bool:
+    """Evidence that is the headline again, or a label such as "President:
+    Norio Nakajima", does not show the article states the event (Medium)."""
+    for t in (title, strip_publisher(title), re.split(r"\s+[|｜]\s+", title or "")[0]):
+        if norm_title(evidence) == norm_title(t) or similar(evidence, t) > 0.9:
+            return False
+    if is_latin(evidence):
+        return len(re.findall(r"[A-Za-z]+", evidence)) >= 8
+    return len(re.sub(r"\s", "", evidence)) >= 20
+
+
 def is_placeholder_date(iso: str) -> bool:
     """The 1st of a month, or the last day of a quarter (reporting periods)."""
     return iso[8:] == "01" or iso[5:] in ("03-31", "06-30", "09-30", "12-31")
@@ -365,6 +545,34 @@ def month_end(iso: str) -> str:
     return (nxt - timedelta(days=1)).date().isoformat()
 
 
+_COMPANY_WORDS = {"the", "company", "co", "ltd", "limited", "inc", "incorporated", "corporation", "corp", "plc",
+                  "holdings", "group", "kabushiki", "kaisha", "kk", "bhd", "berhad", "pt", "tbk"}
+
+
+_GENERIC_PAGE_WORDS = {"newsroom", "news", "press", "release", "releases", "vehicles", "home", "blog", "media",
+                       "centre", "center", "products", "events", "updates", "update", "announcements", "about", "us"}
+
+
+def names_only(title: str, account: str) -> bool:
+    """A page title that is just the company's name ("The Kansai Electric
+    Power Company, Incorporated"): it says nothing about what happened."""
+    words = set(re.findall(r"[a-z]+", (title or "").lower())) - _COMPANY_WORDS - _GENERIC_PAGE_WORDS
+    # "Mazda USA Newsroom - Vehicles": at most one word beyond the company's
+    # name and a site's section names.
+    return len(words - set(re.findall(r"[a-z]+", (account or "").lower()))) <= 1
+
+
+def names_company(title: str, acc: dict) -> bool:
+    """Whether a page title names the company at all: a site's own title
+    ("GoodReturns | NZ's financial adviser news-item centre") or a blog's
+    teaser ("Your testing got faster. Did it get better?") is not a headline
+    about it (v4 reading)."""
+    low = (title or "").lower()
+    names = [a for a in acc.get("aliases") or [] if a] + [acc.get("display_name", "")]
+    words = {w for n in names for w in re.findall(r"[a-z0-9]+", n.lower()) if w not in _COMPANY_WORDS and len(w) >= 3}
+    return any(re.search(r"(?<![a-z0-9])%s(?![a-z0-9])" % re.escape(w), low) for w in words)
+
+
 def is_latin(text: str) -> bool:
     letters = [ch for ch in text or "" if ch.isalpha()]
     return bool(letters) and sum(ch.isascii() for ch in letters) / len(letters) > 0.9
@@ -376,17 +584,25 @@ def strip_publisher(title: str) -> str:
 
 
 def write_json(path: Path, data) -> None:
+    """Written to a temporary file and renamed: a crash never leaves half a
+    file that a resumed run would read as finished (#8)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
+    # The temporary name is this writer's own: two threads writing the same
+    # file must not rename each other's half-written copy (review, 3 Dec).
+    tmp = path.with_name("%s.%d.%d.tmp" % (path.name, os.getpid(), threading.get_ident()))
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
+    tmp.replace(path)
 
 
 def write_csv(path: Path, rows: list[dict], columns: list[str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", newline="", encoding="utf-8-sig") as fh:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with tmp.open("w", newline="", encoding="utf-8-sig") as fh:
         w = csv.DictWriter(fh, fieldnames=columns, extrasaction="ignore")
         w.writeheader()
         for r in rows:
             w.writerow({c: r.get(c, "") for c in columns})
+    tmp.replace(path)
 
 
 # ---------------------------------------------------------------------------
@@ -402,32 +618,60 @@ class Meter:
         self.gemini_in = 0
         self.gemini_out = 0
         self.grounded_calls = 0
+        self.pro_in = 0
+        self.pro_out = 0
         self.skipped_cap = 0
         self.errors: list[str] = []
         self.lock = threading.Lock()
         self.cap_usd = COST_CAP_USD
         self.capped = False
+        self.carried_usd = 0.0
+        self.spend_file: Path | None = None
+        self._saved_at = 0.0
 
     def add(self, **counts) -> None:
         with self.lock:
             for key, value in counts.items():
                 setattr(self, key, getattr(self, key) + value)
+            total = self.total_usd()
+            if self.spend_file is not None and total - self._saved_at >= 0.02:
+                self._saved_at = total
+                write_json(self.spend_file, {"total_usd": round(total, 4)})
 
     def total_usd(self) -> float:
-        return self.exa_usd + self.gemini_usd() + self.grounded_usd()
+        return self.carried_usd + self.exa_usd + self.gemini_usd() + self.grounded_usd()
 
     def over_cap(self) -> bool:
-        """F11: once an account has spent its cap, no further searching. What
-        was already found is still validated, so the overshoot is that only."""
-        if self.cap_usd and self.total_usd() >= self.cap_usd:
+        """F11 / #14: searching (Exa searches and look-ups, Google Search)
+        stops at SEARCH_SHARE of the cap, so the rest is kept for checking what
+        was found."""
+        if self.cap_usd and self.total_usd() >= self.cap_usd * SEARCH_SHARE:
             if not self.capped:
                 self.capped = True
-                print("    cap of USD %.2f reached: no further searching" % self.cap_usd, flush=True)
+                print("    USD %.2f spent: no further searching" % (self.cap_usd * SEARCH_SHARE), flush=True)
             return True
         return False
 
+    def at_hard_cap(self) -> bool:
+        """#14: at the cap itself every paid call stops, Gemini's included.
+        What could not be checked by then is dropped, never kept unchecked."""
+        if self.cap_usd and self.total_usd() >= self.cap_usd:
+            self.capped = True
+            return True
+        return False
+
+    def persist(self, path: Path) -> None:
+        """What this account has spent so far, kept beside its files: a
+        resumed run starts from it, not from zero (#14)."""
+        self.spend_file = path
+        try:
+            self.carried_usd = float(json.loads(path.read_text(encoding="utf-8")).get("total_usd") or 0)
+        except (OSError, ValueError, AttributeError):
+            self.carried_usd = 0.0
+
     def gemini_usd(self) -> float:
-        return (self.gemini_in * GEMINI_IN_PER_M + self.gemini_out * GEMINI_OUT_PER_M) / 1e6
+        return (self.gemini_in * GEMINI_IN_PER_M + self.gemini_out * GEMINI_OUT_PER_M
+                + self.pro_in * PRO_IN_PER_M + self.pro_out * PRO_OUT_PER_M) / 1e6
 
     def grounded_usd(self) -> float:
         return self.grounded_calls * GROUNDED_PER_1K / 1000
@@ -484,7 +728,14 @@ class Exa:
         if r is None or problem:
             self.meter.error("exa %s: %s after 4 attempts" % (name, problem))
             return []
-        write_json(self.raw / ("exa_%s.json" % slug(name)), {"request": payload, "status": r.status_code, "body": body})
+        # A record for debugging only: a unique name (a non-Latin headline's
+        # slug is just "item"), and a failed write never fails the account.
+        try:
+            write_json(self.raw / ("exa_%s_%s.json" % (slug(name)[:60], hashlib.sha1(
+                (name + query).encode("utf-8")).hexdigest()[:10])),
+                {"request": payload, "status": r.status_code, "body": body})
+        except OSError as exc:
+            self.meter.error("raw record %s: %s" % (name, exc))
         if not r.ok:
             self.meter.error("exa %s: HTTP %s %s" % (name, r.status_code, str(body)[:200]))
             return []
@@ -506,6 +757,32 @@ class Exa:
 # request per second across all accounts running in parallel.
 _RSS_LOCK = threading.Lock()
 _RSS_LAST = [0.0]
+
+
+def _exa_contents(self, urls: list[str]) -> dict[str, str]:
+    """Page text by normalised URL, fetched fresh where Exa can."""
+    out: dict[str, str] = {}
+    for start in range(0, len(urls), 20):
+        if self.meter.at_hard_cap():
+            self.meter.add(skipped_cap=1)
+            break
+        chunk = urls[start:start + 20]
+        self.meter.add(exa_calls=1)
+        try:
+            with EXA_SLOTS:
+                r = requests.post("https://api.exa.ai/contents", headers={"x-api-key": self.key}, timeout=120,
+                                  json={"urls": chunk, "text": {"maxCharacters": 40000}, "livecrawl": "fallback"})
+            body = r.json() if r.content else {}
+        except (requests.RequestException, ValueError) as exc:
+            self.meter.error("exa contents: %s" % exc)
+            continue
+        self.meter.add(exa_usd=float(((body.get("costDollars") or {}).get("total")) or 0))
+        for res in body.get("results") or []:
+            out[norm_url(res.get("url") or res.get("id") or "")] = res.get("text") or ""
+    return out
+
+
+Exa.contents = _exa_contents
 
 
 def _rss_pace() -> None:
@@ -566,14 +843,47 @@ def google_news_rss(query: str, edition: tuple[str, str, str], meter: Meter, raw
     return out
 
 
+def public_host(url: str) -> bool:
+    """Whether a URL's host is on the public internet. A link (or a redirect
+    from one) to a private, loopback or cloud-metadata address is never
+    opened from the server (PR review)."""
+    try:
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            return False
+        infos = socket.getaddrinfo(parts.hostname, parts.port or (443 if parts.scheme == "https" else 80))
+    except (ValueError, OSError):
+        return False
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        # Global unicast only: this also refuses shared address space
+        # (100.64.0.0/10, where some clouds keep their metadata service).
+        if not ip.is_global or ip.is_multicast:
+            return False
+    return True
+
+
+def safe_get(url: str, headers: dict) -> tuple[str, int | str]:
+    """GET without the body, following redirects by hand (at most 6) and
+    only to public hosts. Returns the final URL and status."""
+    for _ in range(6):
+        if not public_host(url):
+            return url, "BlockedHost"
+        try:
+            r = requests.get(url, headers=headers, timeout=(10, 20), allow_redirects=False, stream=True)
+            r.close()
+        except requests.RequestException as exc:
+            return url, type(exc).__name__
+        if r.is_redirect and r.headers.get("location"):
+            url = urljoin(url, r.headers["location"])
+            continue
+        return url, r.status_code
+    return url, "TooManyRedirects"
+
+
 def follow_redirect(url: str) -> tuple[str, int | str]:
     """Final URL and status after redirects, without downloading the body."""
-    try:
-        r = requests.get(url, headers=UA, timeout=(10, 20), allow_redirects=True, stream=True)
-        r.close()
-        return r.url, r.status_code
-    except requests.RequestException as exc:
-        return url, type(exc).__name__
+    return safe_get(url, UA)
 
 
 # ---------------------------------------------------------------------------
@@ -593,11 +903,14 @@ class Gemini:
         if self.client is None:
             raise SystemExit("No Gemini key configured in hp-backend settings")
 
-    def json(self, system: str, user: str) -> dict | None:
+    def json(self, system: str, user: str, model: str = "") -> dict | None:
         for attempt in range(3):
+            if self.meter.at_hard_cap():
+                self.meter.add(skipped_cap=1)
+                return None
             self.meter.add(gemini_calls=1)  # every attempt is paid for
             try:
-                resp = self.create(self.client, model=self.settings.chat_model,
+                resp = self.create(self.client, model=model or self.settings.chat_model,
                                    response_format={"type": "json_object"}, temperature=0.1,
                                    messages=[{"role": "system", "content": system},
                                              {"role": "user", "content": user}],
@@ -611,8 +924,12 @@ class Gemini:
                 # them apart from completion_tokens.
                 details = getattr(usage, "completion_tokens_details", None)
                 thinking = getattr(details, "reasoning_tokens", 0) or 0 if details else 0
-                self.meter.add(gemini_in=getattr(usage, "prompt_tokens", 0) or 0,
-                               gemini_out=(getattr(usage, "completion_tokens", 0) or 0) + thinking)
+                tokens_in = getattr(usage, "prompt_tokens", 0) or 0
+                tokens_out = (getattr(usage, "completion_tokens", 0) or 0) + thinking
+                if "pro" in (model or ""):
+                    self.meter.add(pro_in=tokens_in, pro_out=tokens_out)
+                else:
+                    self.meter.add(gemini_in=tokens_in, gemini_out=tokens_out)
             content = ((resp.choices or [None])[0].message.content if resp.choices else "") or ""
             parsed = parse_json(content)
             if parsed:
@@ -620,7 +937,9 @@ class Gemini:
         self.meter.error("gemini: unreadable JSON after 3 attempts")
         return None
 
-    def grounded(self, prompt: str) -> tuple[str, list[dict], list[dict]]:
+    def grounded(self, prompt: str, check: bool = False) -> tuple[str, list[dict], list[dict]]:
+        """check=True: a confirmation of something already found, which only
+        the hard cap stops (searching for new items stops earlier)."""
         s = self.settings
         model = s.GEMINI_MODEL_NAME.split("/")[-1]
         if s.llm_provider == "vertex":
@@ -630,7 +949,7 @@ class Gemini:
         else:
             url = "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent" % model
             tool = {"google_search": {}}
-        if self.meter.over_cap():
+        if self.meter.at_hard_cap() if check else self.meter.over_cap():
             self.meter.add(skipped_cap=1)
             return "", [], []
         r, body, problem = None, {}, ""
@@ -701,20 +1020,22 @@ Return JSON: {"keep": [numbers to keep], "reject": {"<number>": "short reason"}}
 
 VALIDATE_SYSTEM = """You validate news items for a B2B sales intelligence platform that sells HP PCs, workstations, displays, printers, Poly collaboration and 3D printing. You follow these rules exactly.
 
-COMPANY MAPPING: the item must be about the account itself, judged by name, domain, country and business context. Reject companies with similar names.
+COMPANY MAPPING: the item must be about the account itself, judged by name, domain, country and business context. Reject companies with similar names. A short name can also be an ordinary word or abbreviation: "ANZ" also means the Australia-New Zealand region ("ANZ executives", "ANZ market", "across ANZ") - an article about businesses in a region is not about the company, even when it uses the same letters.
 PARENT / SUBSIDIARY: if the item is about the account's parent or a sister company, keep it ONLY when the article explicitly says it covers this account (names this subsidiary, its country or unit). Group-level news - a group contract, a group executive, group results - does NOT belong to a subsidiary unless the article says the subsidiary is part of it. A parent's local event (e.g. a new warehouse in another country) does not belong to a subsidiary. For a parent account, news about one of its subsidiaries is kept when it is material to the group (a subsidiary CEO, CRO or COO appointment, results, a large contract); if that subsidiary is listed under "Other accounts in this group", it is filed under that account instead, so name it in about_account. Set about_account to the exact name of the other account in the group (from "Other accounts in this group") that the item is mainly about, or "" when it is about this account or the group as a whole.
 SOURCE ACCURACY: the article text must support the headline and the event. If the text is missing or does not support it, reject.
-DATES: give event_date (the day the event happened or was announced, as stated in THIS article) and publication_date (when this article was published). If the article states only a month, a quarter, a half-year or a period end (e.g. "results for the half-year to 31 March"), set date_precision to "month" or "period", give that wording in date_stated, and set event_date to the day the article reports it was announced (or the publication date). For results and reports, event_date is the ANNOUNCEMENT date, never the period end. Never put the 1st of a month as if it were the day of the event. Otherwise date_precision is "day". The "Published" value given with each item comes from search-engine metadata and is OFTEN WRONG (it is sometimes simply the day the page was crawled). Take dates from the ARTICLE TEXT: a dateline, a stated date, or unmistakable context. Set date_basis to "article_text" when the event date is stated in or clearly implied by the article text, or "metadata_only" when the only date you have is the "Published" value. A date printed at the top of a web page that equals today is usually the website's clock, not the article's date - do not use it. Check that the content fits the date: an article describing something that happened years ago (e.g. it mentions an acquisition from 2009 as "last week") is old even if its metadata or page header says today. event_date is never in the future: for something announced now that takes effect later (an appointment starting next year, a plant opening in 2028), event_date is the announcement date. A recent article about an old event is NOT a new event: if the event happened before {cutoff}, reject with reason "old_event". If no event date can be determined at all, reject with reason "no_date".
+DATES: give event_date (the day the event happened or was announced, as stated in THIS article) and publication_date (when this article was published). If the article states only a month, a quarter, a half-year or a period end (e.g. "results for the half-year to 31 March"), set date_precision to "month" or "period", give that wording in date_stated, and set event_date to the day the article reports it was announced (or the publication date). For results and reports, event_date is the ANNOUNCEMENT date, never the period end. Never put the 1st of a month as if it were the day of the event. Otherwise date_precision is "day". The "Published" value given with each item comes from search-engine metadata and is OFTEN WRONG (it is sometimes simply the day the page was crawled). Take dates from the ARTICLE TEXT: a dateline, a stated date, or unmistakable context. Set date_basis to "article_text" when the event date is stated in or clearly implied by the article text, or "metadata_only" when the only date you have is the "Published" value. A date printed at the top of a web page that equals today is usually the website's clock, not the article's date - do not use it. Check that the content fits the date: an article describing something that happened years ago (e.g. it mentions an acquisition from 2009 as "last week") is old even if its metadata or page header says today. event_date is never in the future: for something announced now that takes effect later (an appointment starting next year, a plant opening in 2028), event_date is the announcement date. A recent page that re-reports something that happened years earlier (an app or product that launched long ago "goes live", details such as old phone OS versions, people or figures from a past era) is an old event even when the page itself is dated recently. A recent article about an old event is NOT a new event: if the event happened before {cutoff}, reject with reason "old_event". If no event date can be determined at all, reject with reason "no_date".
 RELEVANCE: judge meaning and context, not keyword presence. The account must be the MAIN subject of the event, doing or announcing something itself; an article about another company, a regulator, the economy or an industry in which the account is only mentioned is rejected (reason not_relevant). The item must be a concrete business development (initiative, investment, expansion, hiring, funding, M&A, launch, transformation, procurement, leadership change, results, partnership, security incident, compliance or ESG programme, or a device/print/collaboration/3D printing project). Rejected: opinion and analysis pieces, columns and op-eds (including pieces written by the account's own executives), podcast or video episodes, stock or share-price commentary, interest-rate and market forecasts, listicles, product reviews, generic industry articles, multi-company roundups where several companies are covered side by side (e.g. "ANZ, NAB, Commonwealth and Macquarie pouring billions into India"), and routine customer notices (rate or fee changes, terms updates, scam warnings to customers, service outages). Use reason "not_relevant" for all of these.
 TOPIC: choose exactly one topic key from this list: {topics}
-Choose the topic from what the event IS, not from words that appear in it. If no topic fits, return topic "none" and keep false with reason "not_relevant". Examples that fit NO topic: asbestos found in schools, a plant being decommissioned, reactor trouble or an outage, a fuel storage arrangement, a photo booth or fan event, a CEO visiting dealers, "no successor model before 2030", staff holidays. Expansion topics are only for NEW or LARGER operations (opening, building, entering, growing) - never closures, decommissioning or incidents. product_service_launch is only for a new product or service actually launched.
+Choose the topic from what the event IS, not from words that appear in it. If no topic fits, return topic "none" and keep false with reason "not_relevant". Examples that fit NO topic: asbestos found in schools, a plant being decommissioned, reactor trouble or an outage, a fuel storage arrangement, a photo booth or fan event, a CEO visiting dealers, a model that will NOT come before a future year ("no successor before 2030"), staff holidays, an employee newsletter or internal magazine, a sponsorship (sport, fashion, arts), a competition or award win, a share-price move or analyst downgrade. Device topics (PCs, workstations, displays, printers, collaboration, 3D printing) are only for the account itself buying, deploying or replacing such equipment - not for it (or a subsidiary) selling, recycling or reselling used devices. Expansion topics are only for NEW or LARGER operations (opening, building, entering, growing) - never closures, decommissioning or incidents. product_service_launch is only for a new product or service actually launched.
+DIRECTION: "growth" when the account opens, builds, hires, invests or expands; "reduction" when it cuts jobs, closes, shrinks, cancels, withdraws from, sells or exits something; otherwise "neutral". A cancelled project, a store count going down, or job cuts are "reduction" whatever topic they touch.
+YEAR: year_stated is true only when the article text itself states the event's year (or a full date with the year). A page that says only "Tuesday, May 17" does not state the year: do not supply one from the metadata.
 EVIDENCE: copy ONE sentence from the article text, character for character, that states the event itself (who did what) - not a side detail such as the date of a notice or a quote about something else. Do not translate, shorten or paraphrase it. If no sentence in the text states the event, reject with reason "unsupported".
 FACTS: the headline and summary use the article's own figures, names and dates; never a number the article does not give (if the article says $1bn, do not write $1.7bn).
 SOURCE TYPE: social media posts (LinkedIn, Facebook, X, YouTube) are not news sources: reject with reason "not_relevant".
 SUMMARY: one or two factual sentences in English using only facts in the article. No HP recommendation, no speculation.
 
 Answer for every numbered item separately, using ONLY that item's own article text; never carry a headline, date or detail from one item to another. Repeat each item's URL exactly as given.
-Return JSON: {{"items": [{{"n": <number>, "url": "<the item's URL exactly as given>", "keep": true/false, "reason": "<if rejected: wrong_company | parent_not_subsidiary | unsupported | old_event | no_date | not_relevant | duplicate>", "belongs_to": "account | parent_group_wide | subsidiary", "about_account": "<other group account name or empty>", "topic": "<topic key or none>", "event_date": "YYYY-MM-DD", "date_basis": "article_text | metadata_only", "date_precision": "day | month | period", "date_stated": "<wording if not a day>", "publication_date": "YYYY-MM-DD or empty", "headline": "<clear English headline>", "evidence": "<verbatim sentence>", "summary": "<factual summary>", "confidence": "High | Medium | Low"}}]}}"""
+Return JSON: {{"items": [{{"n": <number>, "url": "<the item's URL exactly as given>", "keep": true/false, "reason": "<if rejected: wrong_company | parent_not_subsidiary | unsupported | old_event | no_date | not_relevant | duplicate>", "belongs_to": "account | parent_group_wide | subsidiary", "about_account": "<other group account name or empty>", "topic": "<topic key or none>", "event_date": "YYYY-MM-DD", "date_basis": "article_text | metadata_only", "date_precision": "day | month | period", "date_stated": "<wording if not a day>", "stated_month": "YYYY-MM of the stated month or period end, or empty", "year_stated": true/false, "direction": "growth | reduction | neutral", "publication_date": "YYYY-MM-DD or empty", "headline": "<clear English headline>", "evidence": "<verbatim sentence>", "summary": "<factual summary>", "confidence": "High | Medium | Low"}}]}}"""
 
 # Before paying to find an article's text, the same rules on what is already
 # known (headline, outlet, date, snippet): most rejections - wrong company,
@@ -725,7 +1046,7 @@ PRECHECK_NOTE = """
 
 PRE-CHECK MODE: the full article text is NOT available yet, only the headline, outlet, date and a snippet. Do not reject for missing text or for "unsupported". Reject only when the headline and snippet already show: wrong_company, parent_not_subsidiary, old_event, or not_relevant. When in doubt, keep."""
 
-MERGE_SYSTEM ="""You group news items that report the SAME underlying event: the same company, the same announcement or occurrence, the same main people, places, amounts and products, and event dates within a few days of each other. Headlines may differ and articles may come from different outlets or languages. Examples of the SAME event: "ANZ creates chief AI role", "ANZ poaches first AI chief Kai Yang from HSBC" and "ANZ Banking Group finds AI chief"; "ANZ to commence external audit tender process" and "ANZ launches tender for new external audit provider"; "ANZ NZ CEO to retire; Ben Kelleher to take over" and "ANZ NZ names Ben Kelleher as next CEO". NOT the same event: two separate appointments (a CEO named in June and a chief risk officer named in November), two announcements made on the same day about different things (a stake in a wind farm and a withdrawal from another project; results and a plant delay), an acquisition announced and later completed, a holiday schedule and an AI project. When unsure, do not group.
+MERGE_SYSTEM ="""You group news items that report the SAME underlying event: the same company, the same announcement or occurrence, the same main people, places, amounts and products, and event dates within a few days of each other. Headlines may differ and articles may come from different outlets or languages. Examples of the SAME event: "ANZ creates chief AI role", "ANZ poaches first AI chief Kai Yang from HSBC" and "ANZ Banking Group finds AI chief"; "ANZ to commence external audit tender process" and "ANZ launches tender for new external audit provider"; "ANZ NZ CEO to retire; Ben Kelleher to take over" and "ANZ NZ names Ben Kelleher as next CEO". Several outlets reporting one plan or announcement are the SAME event even with different wording and figures in different currencies, e.g. "Murata plans about 1 trillion yen for capacitors" and "Murata unveils JPY 1 trillion MLCC expansion plan". NOT the same event: a regulatory disclosure statement and a news story about lending trends; quarterly results and an interview about an investment theme; two separate appointments (a CEO named in June and a chief risk officer named in November), two announcements made on the same day about different things (a stake in a wind farm and a withdrawal from another project; results and a plant delay), an acquisition announced and later completed, a holiday schedule and an AI project. When unsure, do not group.
 Return JSON: {"groups": [[ids of items that are the same event], ...]} containing only groups with two or more ids."""
 
 FALLBACK_PROMPT = """Search the web for news from the last 12 months (since {since}) about {name} ({domain}, {country}) on these topics: {topics}.
@@ -738,8 +1059,10 @@ Answer with JSON only: {{"items": [{{"headline": "...", "date": "YYYY-MM-DD", "o
 CHECK_SYSTEM = """You check rows of a news database. For each numbered row you get a headline, an event date and an evidence sentence, followed by the text of the linked article.
 same_story: false ONLY if the linked article is about a different event or company than the headline, or plainly contradicts a figure, name or role in the headline. Otherwise true. Different wording is not a mismatch, and neither is a short text: if the text is only a snippet, judge only what it shows and do not mark false for details it leaves out.
 article_event_date: the date (YYYY-MM-DD) on which the article says this event happened or was announced; if it gives none, the article's own date if the text shows it; otherwise "". Do not compare it with the row's date yourself.
+first_happened_year: if you KNOW from your own knowledge that this same event - the same launch, opening, appointment or deal, not a later step of it - first happened in an earlier year than the row's event date (for example a page dated 2026 reporting that an app "goes live" which went live in 2022), give that year; otherwise "". Only when you are sure. A LATER STEP of an earlier deal or plan is new news and gets "": customers being moved in 2026 after a 2022 merger, a plant opening in 2026 that was announced in 2024, a second phase, a completion, a new figure or a new date.
+news_event: false if the article is not a report of something the company did or decided, but an opinion, comment or interview answer (an executive "says" what others should do), a speech or opening statement, a blog or how-to piece, an analysis of what others can learn from it, a customer advice notice ("a reminder to review your settings"), or a routine filing notice; true for a concrete business event (including results, appointments, deals, launches, cuts and closures, even when reported through a speech or interview).
 Judge each row only on its own article. Repeat each row's URL exactly as given.
-Return JSON: {"items": [{"n": <number>, "url": "<url>", "same_story": true/false, "article_event_date": "YYYY-MM-DD or empty", "reason": "<short, if same_story is false>"}]}"""
+Return JSON: {"items": [{"n": <number>, "url": "<url>", "same_story": true/false, "news_event": true/false, "article_event_date": "YYYY-MM-DD or empty", "first_happened_year": "YYYY or empty", "reason": "<short, if same_story or news_event is false or a year is given>"}]}"""
 
 
 # ---------------------------------------------------------------------------
@@ -763,7 +1086,8 @@ def local_names(gem: Gemini, acc: dict) -> dict:
         "\"local_names\": [\"name(s) in the local language and script used by local press, max 2, empty list if the local press uses the English name\"]}")
     out = out or {}
     english = clean(out.get("english_name")) or acc["search_name"]
-    locs = [clean(x) for x in (out.get("local_names") or []) if clean(x)][:2]
+    raw = out.get("local_names")
+    locs = [clean(x) for x in (raw if isinstance(raw, list) else []) if isinstance(x, str) and clean(x)][:2]
     return {"english": english, "local": locs}
 
 
@@ -800,7 +1124,7 @@ def collect(acc: dict, names: dict, exa: Exa, meter: Meter, raw: Path, since: st
     return cands
 
 
-def dedupe_candidates(cands: list[dict]) -> list[dict]:
+def dedupe_candidates(cands: list[dict], dropped: list[dict] | None = None) -> list[dict]:
     """Exact duplicates only (same URL, or same headline). Same-event merging
     happens after validation, when the content is known."""
     seen_url, seen_title, out = set(), set(), []
@@ -808,14 +1132,25 @@ def dedupe_candidates(cands: list[dict]) -> list[dict]:
     for c in sorted(cands, key=lambda c: 0 if c["found_by"] == "exa" else 1):
         u, t = norm_url(c["url"]), norm_title(c["title"])
         if not c["url"] or not t or u in seen_url or t in seen_title:
+            if dropped is not None and c["url"] and t:
+                dropped.append({**c, "stage": "search", "reason": "duplicate (same link or headline)"})
             continue
         seen_url.add(u)
         seen_title.add(t)
         out.append(c)
-    # An RSS item whose headline matches an Exa result is the same article.
+    # An RSS item whose headline matches an Exa result is the same article -
+    # when the figures and acronyms agree too (#13: "names new CFO" is not
+    # "names new CTO"). What is dropped here is logged.
     exa_titles = [c["title"] for c in out if c["found_by"] == "exa"]
-    return [c for c in out if c["found_by"] == "exa"
-            or not any(similar(c["title"], t) > 0.85 for t in exa_titles)]
+    kept = []
+    for c in out:
+        twin = None if c["found_by"] == "exa" else next(
+            (t for t in exa_titles if similar(c["title"], t) > 0.85 and _key_tokens(c["title"]) == _key_tokens(t)), None)
+        if twin is None:
+            kept.append(c)
+        elif dropped is not None:
+            dropped.append({**c, "stage": "search", "reason": "same_article_as (%s)" % twin[:80]})
+    return kept
 
 
 def triage(gem: Gemini, acc: dict, cands: list[dict], dropped: list[dict]) -> list[dict]:
@@ -828,8 +1163,9 @@ def triage(gem: Gemini, acc: dict, cands: list[dict], dropped: list[dict]) -> li
         if res is None:
             kept.extend(batch)  # never lose candidates to a failed call
             continue
-        keep = {int(x) for x in res.get("keep", []) if str(x).isdigit()}
-        reasons = res.get("reject") or {}
+        keep_raw = res.get("keep") if isinstance(res.get("keep"), list) else []
+        keep = {int(x) for x in keep_raw if str(x).isdigit()}
+        reasons = res.get("reject") if isinstance(res.get("reject"), dict) else {}
         for i, c in enumerate(batch):
             if i in keep or str(i) not in reasons:
                 kept.append(c)
@@ -936,8 +1272,12 @@ def metadata_date_suspect(c: dict, run_date: str) -> bool:
     published = c.get("published") or ""
     if not published:
         return True
-    yesterday = (datetime.fromisoformat(run_date) - timedelta(days=1)).date().isoformat()
-    return published >= yesterday
+    # The last three days: a page crawled then is often dated by the crawl
+    # or by the site's own clock in its header (v4: a 2016 story dated two
+    # days before the run). Real news of those days also comes through
+    # Google News, whose dates come from the publisher.
+    recent = (datetime.fromisoformat(run_date) - timedelta(days=3)).date().isoformat()
+    return published >= recent
 
 
 def _judge(gem: Gemini, system: str, acc: dict, batch: list[dict]) -> dict[int, dict]:
@@ -955,7 +1295,10 @@ def _echoed(res: dict | None, batch: list[dict]) -> dict[int, dict]:
     another is discarded, and that item is asked again in a smaller batch. With
     one item per call there is nothing to mix up, so the echo is not needed."""
     verdicts = {}
-    for v in (res or {}).get("items") or []:
+    items = (res or {}).get("items")
+    for v in items if isinstance(items, list) else []:
+        if not isinstance(v, dict):
+            continue
         try:
             n = int(v.get("n"))
         except (TypeError, ValueError):
@@ -1006,9 +1349,10 @@ def validate(gem: Gemini, acc: dict, cands: list[dict], cutoff: str, dropped: li
             if precheck:
                 kept.append(c)
             else:
-                dropped.append({**c, "stage": stage, "reason": "not_checked (model error after retries)"})
+                dropped.append({**c, "stage": stage, "reason": "skipped_cap (not checked)" if gem.meter.at_hard_cap()
+                                else "not_checked (model error after retries)"})
             continue
-        if not v.get("keep"):
+        if as_bool(v.get("keep")) is not True:
             dropped.append({**c, "stage": stage, "reason": clean(v.get("reason")) or "rejected"})
             continue
         if precheck:
@@ -1025,7 +1369,7 @@ def validate(gem: Gemini, acc: dict, cands: list[dict], cutoff: str, dropped: li
         if link_day and (month_end(link_day) if link_precision == "month" else link_day) < cutoff:
             dropped.append({**c, "stage": stage, "reason": "old_article (link dated %s)" % link_day})
             continue
-        publication_date = source_date or iso_date(v.get("publication_date")) or c["published"]
+        publication_date = source_date or iso_date(v.get("publication_date")) or ("" if suspect else c["published"])
         if publication_date and publication_date < cutoff:
             dropped.append({**c, "stage": stage, "reason": "old_article (published %s)" % publication_date})
             continue
@@ -1039,14 +1383,6 @@ def validate(gem: Gemini, acc: dict, cands: list[dict], cutoff: str, dropped: li
         # 30 Nov 2026). Real news of the day also arrives through Google News,
         # whose dates come from the publisher, so nothing true is lost.
         yesterday = (now() - timedelta(days=1)).date().isoformat()
-        if suspect and event_date and event_date >= yesterday:
-            dropped.append({**c, "stage": stage, "reason": "date_unconfirmed (crawl date, not the article's)"})
-            continue
-        if event_date and event_date > today:
-            # H4: the prompt asks for the announcement date, so a future date
-            # is a wrong answer; setting it to today would be a placeholder too.
-            dropped.append({**c, "stage": stage, "reason": "future_date (%s)" % event_date})
-            continue
         # F7: an event cannot be reported before it happens. A gap of a day or
         # two is a timezone difference; more means the date is not this
         # article's (N4) and the row is not trusted.
@@ -1057,35 +1393,77 @@ def validate(gem: Gemini, acc: dict, cands: list[dict], cutoff: str, dropped: li
                                 % (event_date, publication_date)})
                 continue
             event_date = publication_date
-        # N4: when the article gives only a month or a period, no day is
-        # invented: the row carries the announcement (publication) day and says so.
+        # N4 / #10: when the article gives only a month or a period, no day is
+        # invented: the row carries the announcement (publication) day and says
+        # so; and the stated month itself must be inside the 12 months (v3 row
+        # 292 was a June 2025 event shown at its May 2026 report).
         date_note = ""
         precision = clean(v.get("date_precision")).lower()
         if precision in ("month", "period"):
-            date_note = "article gives only %s: %s" % (precision, clean(v.get("date_stated")) or "no exact day")
-            if publication_date:
-                event_date = publication_date
-        # H4: the 1st of a month or a quarter end is usually a placeholder (a
-        # model's guess, or a reporting period) unless the evidence itself
-        # states that day. Then the article's own publication day is used when
-        # the link or a publisher feed gives it; otherwise there is no date.
-        # A link or publisher feed dated that same day confirms it (news does
-        # happen on the 1st).
-        if event_date and not date_note and is_placeholder_date(event_date) and source_date != event_date \
-                and not date_in_text(event_date, clean(v.get("evidence"))):
-            if source_date and not is_placeholder_date(source_date):
-                date_note = "article states no day; publication day used"
-                event_date = source_date
-            else:
-                dropped.append({**c, "stage": stage, "reason": "placeholder_date (%s)" % event_date})
+            stated = stated_month(clean(v.get("stated_month")), clean(v.get("date_stated")))
+            if stated and month_end(stated + "-01") < cutoff:
+                dropped.append({**c, "stage": stage, "reason": "old_event (article gives %s)" % stated})
                 continue
+            date_note = "the article gives only %s (%s); shown at the day it was reported" % (
+                precision, clean(v.get("date_stated")) or stated or "no exact day")
+            if not publication_date:
+                dropped.append({**c, "stage": stage, "reason": "no_date (only a month, no publication day)"})
+                continue
+            event_date = publication_date
+        else:
+            # H4: the 1st of a month or a quarter end is usually a placeholder
+            # unless the evidence states that day; a link or publisher feed
+            # dated that same day confirms it.
+            if event_date and is_placeholder_date(event_date) and source_date != event_date \
+                    and not date_in_text(event_date, clean(v.get("evidence"))):
+                if source_date and not is_placeholder_date(source_date):
+                    date_note = "the article states no day; shown at the day it was published"
+                    event_date = source_date
+                else:
+                    dropped.append({**c, "stage": stage, "reason": "placeholder_date (%s)" % event_date})
+                    continue
         if not event_date:
             dropped.append({**c, "stage": stage, "reason": "no_date"})
+            continue
+        # #15: a year the article does not state is not taken from search
+        # metadata (v3 row 31: a 2016 story, "Tuesday, May 17", shown as
+        # 17 May 2026). It must be in the text, or come from the link or a
+        # publisher feed.
+        text = c.get("text") or ""
+        if not year_supported(event_date, text, c, v):
+            dropped.append({**c, "stage": stage, "reason": "year_not_stated (%s)" % event_date[:4]})
+            continue
+        # v4 batch 1: "SYDNEY (May 17): ANZ is getting rid of about 200 jobs"
+        # on a page whose header shows the site's date (30 Nov 2026). The
+        # article's own dateline wins over any date given to the page.
+        line_day = dateline_conflict(event_date, text) or (
+            dateline_conflict(publication_date, text) if publication_date else "")
+        if line_day:
+            dropped.append({**c, "stage": stage, "reason": "dateline_conflict (article: %s, row %s)"
+                            % (line_day, event_date)})
+            continue
+        bad_day = weekday_conflict(event_date, text)
+        if bad_day:
+            dropped.append({**c, "stage": stage, "reason": "weekday_mismatch (%s, %s)" % (event_date, bad_day)})
+            continue
+        # The final date is checked last (#10): nothing set above escapes it.
+        if suspect and event_date >= yesterday:
+            dropped.append({**c, "stage": stage, "reason": "date_unconfirmed (crawl date, not the article's)"})
+            continue
+        if event_date > today:
+            dropped.append({**c, "stage": stage, "reason": "future_date (%s)" % event_date})
             continue
         if event_date < cutoff:
             dropped.append({**c, "stage": stage, "reason": "old_event"})
             continue
         topic = clean(v.get("topic"))
+        no_event = NO_EVENT.search(" ".join((c["title"], clean(v.get("headline")))))
+        if no_event:
+            # Classes the review flagged twice: a model that will NOT come
+            # before a year, and sponsorships - not something the company did
+            # that a seller can act on.
+            dropped.append({**c, "stage": stage, "reason": "no_topic_fits (%s)" % no_event.group(0)[:40]})
+            continue
         if topic not in PERIPHERAL_AREAS:
             # N6: nothing fits, so it is not a signal; never a guessed topic.
             dropped.append({**c, "stage": stage, "reason": "no_topic_fits"})
@@ -1095,7 +1473,8 @@ def validate(gem: Gemini, acc: dict, cands: list[dict], cutoff: str, dropped: li
         # English headline only for other scripts and for page titles that are
         # a file name or a site's generic page title.
         own = strip_publisher(c["title"])
-        if is_latin(own) and not looks_like_filename(own) and len(own) >= 25:
+        if is_latin(own) and not looks_like_filename(own) and len(own) >= 25 \
+                and not names_only(own, acc.get("display_name", "")) and names_company(own, acc):
             headline = own
         else:
             headline = clean(v.get("headline")) or own
@@ -1107,10 +1486,11 @@ def validate(gem: Gemini, acc: dict, cands: list[dict], cutoff: str, dropped: li
                 # N11: the outlet is the link's site, not a name from a feed.
                 "publisher": host(c["url"]) or c.get("publisher", ""),
                 "date_note": date_note,
+                "direction": direction_of(clean(v.get("direction")), c["title"], clean(v.get("headline"))),
                 "belongs_to": clean(v.get("belongs_to")) or "account",
                 "about_account": clean(v.get("about_account")),
                 "confidence": clean(v.get("confidence")) or "Medium"}
-        if is_verbatim(item["evidence"], c.get("text") or ""):
+        if is_verbatim(item["evidence"], c.get("text") or "") and states_something(item["evidence"], c["title"]):
             kept.append(item)
         else:
             need_evidence.append(item)
@@ -1127,7 +1507,7 @@ def validate(gem: Gemini, acc: dict, cands: list[dict], cutoff: str, dropped: li
     for batch, quotes in pmap(ask, batches, workers=GEMINI_PARALLEL):
         for i, it in enumerate(batch):
             quote = quotes.get(i, "")
-            if is_verbatim(quote, it.get("text") or ""):
+            if is_verbatim(quote, it.get("text") or "") and states_something(quote, it["title"]):
                 kept.append({**it, "evidence": quote})
             else:
                 dropped.append({**it, "title": it["headline"], "stage": stage,
@@ -1157,8 +1537,11 @@ def check_and_validate(gem: Gemini, exa: Exa, acc: dict, cands: list[dict], sinc
     for c in pmap(lambda c: resolve(c, exa, since), pending):
         if not c["url"]:
             continue
-        if needs_text(c) and exa.meter.capped:
-            dropped.append({**c, "stage": "resolve", "reason": "skipped_cap (article not read)"})
+        if needs_text(c):
+            # No article found behind it: nothing to check the headline,
+            # date or evidence against, so it is not kept on a snippet.
+            dropped.append({**c, "stage": "resolve", "reason": "skipped_cap (article not read)" if exa.meter.capped
+                            else "no_article_text (article not found)"})
             continue
         resolved.append(c)
     return validate(gem, acc, ready + resolved, since, dropped)
@@ -1168,6 +1551,48 @@ def check_and_validate(gem: Gemini, exa: Exa, acc: dict, cands: list[dict], sinc
 # taken to be from another time (an event is usually reported the same day or
 # the next; a week covers weekends and weekly titles).
 CHECK_DATE_DAYS = 7
+
+
+CONFIRM_OLD_PROMPT = """Use Google Search to check one news item about {name}.
+Headline: {headline}
+Event date given: {event_date}
+Evidence sentence: {evidence}
+A first check believes this same event first happened in {year}. Search for when THIS occurrence first happened. Answer same_occurrence true ONLY if the evidence describes the very same occurrence as one that first happened before {event_date} (the same launch, opening, appointment, deal or announcement, merely re-reported later). Answer false if it is a later step, phase, completion, migration, new figure or new date of an earlier event, or if you cannot confirm.
+Answer with JSON only: {{"first_happened": "YYYY-MM or YYYY", "same_occurrence": true/false, "reason": "<short>"}}"""
+
+
+OLD_SCREEN_SYSTEM = """For each numbered news row, answer one question from your own knowledge: did this same occurrence (the same launch, opening, appointment, deal or announcement) first happen in an EARLIER YEAR than the row's event date, so that this article merely re-reports it? A later step, phase, completion, migration, new figure or consequence of an earlier event is NOT a re-report.
+Return JSON: {"items": [{"n": <number>, "url": "<url>", "re_report_of_year": "YYYY or empty"}]}"""
+
+
+def old_event_screen(gem: "Gemini", acc: dict, items: list[dict], passes: int = 2) -> dict[int, str]:
+    """Rows that may re-report an event from an earlier year: a wide, cheap
+    screen (Gemini's memory, asked twice - one answer flagged a 2026 repost
+    of a 2022 app launch two times in three). confirm_old decides."""
+    found: dict[int, str] = {}
+    for _ in range(passes):
+        for start in range(0, len(items), 15):
+            part = items[start:start + 15]
+            res = gem.json(OLD_SCREEN_SYSTEM + UNTRUSTED, account_brief(acc) + "\n\nRows:\n" + items_json(
+                [{"n": j, "url": it["url"], "headline": it["headline"], "event_date": it["event_date"],
+                  "evidence": (it.get("evidence") or "")[:300]} for j, it in enumerate(part)]))
+            for n, v in _echoed(res, part).items():
+                year = str(v.get("re_report_of_year") or "").strip()
+                if re.fullmatch(r"(19|20)\d\d", year):
+                    found.setdefault(start + n, year)
+    return found
+
+
+def confirm_old(gem: "Gemini", acc: dict, it: dict, year: str) -> bool:
+    """Google Search, through Gemini, confirms that a row re-reports an
+    event from an earlier year (a fact lookup: the model's own memory gave
+    different answers to the same question; Gemini Pro is not available)."""
+    text, _chunks, _supports = gem.grounded(CONFIRM_OLD_PROMPT.format(
+        name=acc.get("display_name", ""), headline=it["headline"], event_date=it["event_date"],
+        evidence=(it.get("evidence") or "")[:400], year=year), check=True)
+    res = parse_json(text) or {}
+    first = str(res.get("first_happened") or "")
+    return as_bool(res.get("same_occurrence")) is True and bool(re.match(r"(19|20)\d\d", first))         and first[:4] < it["event_date"][:4]
 
 
 def headline_check(gem: Gemini, acc: dict, items: list[dict], dropped: list[dict]) -> list[dict]:
@@ -1200,24 +1625,53 @@ def headline_check(gem: Gemini, acc: dict, items: list[dict], dropped: list[dict
         return got_all
 
     verdicts = run(list(range(len(items))), (5, 1))
-    doubtful = [i for i, v in verdicts.items() if v.get("same_story") is False]
+    # v4 reading: opinion pieces and advice notices were kept although the
+    # rules exclude them; asked here per row, and confirmed like a mismatch.
+    doubtful = [i for i, v in verdicts.items()
+                if as_bool(v.get("same_story")) is False or as_bool(v.get("news_event")) is False]
     if doubtful:
         second = run(doubtful, (1,))
         for i in doubtful:
             if i in second:
-                verdicts[i] = {**verdicts[i], **second[i]} if second[i].get("same_story") is False else second[i]
+                verdicts[i] = second[i]
             else:
                 verdicts[i] = {**verdicts[i], "same_story": True}  # not confirmed: kept
+    # A row said to have first happened in an earlier year is dropped only
+    # when a second, narrower question confirms it is that very occurrence
+    # and not a later step (v4 check: a 2026 customer move after a 2022
+    # merger was flagged by the first question).
+    screened = old_event_screen(gem, acc, items)
+    for i in range(len(items)):
+        v = verdicts.setdefault(i, {})
+        year = str(v.get("first_happened_year") or "").strip()
+        if not re.fullmatch(r"(19|20)\d\d", year):
+            year = screened.get(i, "")
+        v["first_happened_year"] = ""
+        if re.fullmatch(r"(19|20)\d\d", year) and int(year) < int(items[i]["event_date"][:4]):
+            if confirm_old(gem, acc, items[i], year):
+                v["first_happened_year"] = year
     out = []
     for i, it in enumerate(items):
         v = verdicts.get(i) or {}
         said = iso_date(v.get("article_event_date"))
-        if v.get("same_story") is False:
+        if not v and gem.meter.at_hard_cap():
+            dropped.append({**it, "title": it["headline"], "stage": "headline_check", "reason": "skipped_cap (not checked)"})
+        elif as_bool(v.get("same_story")) is False:
             dropped.append({**it, "title": it["headline"], "stage": "headline_check",
                             "reason": "headline_mismatch (%s)" % clean(v.get("reason"))[:80]})
+        elif as_bool(v.get("news_event")) is False:
+            dropped.append({**it, "title": it["headline"], "stage": "headline_check",
+                            "reason": "not_news (%s)" % clean(v.get("reason"))[:80]})
         elif said and _days_apart(said, it["event_date"]) > CHECK_DATE_DAYS:
             dropped.append({**it, "title": it["headline"], "stage": "headline_check",
                             "reason": "date_mismatch (article gives %s, row %s)" % (said, it["event_date"])})
+        elif re.fullmatch(r"(19|20)\d\d", str(v.get("first_happened_year") or "").strip()) \
+                and int(str(v["first_happened_year"]).strip()) < int(it["event_date"][:4]):
+            # v4: a 2026 page re-reporting the 2022 launch of an app. The page
+            # is dated 2026, so only knowledge of the event can tell.
+            dropped.append({**it, "title": it["headline"], "stage": "headline_check",
+                            "reason": "old_event (first happened in %s: %s)" % (
+                                str(v["first_happened_year"]).strip(), clean(v.get("reason"))[:60])})
         else:
             out.append(it)
     return out
@@ -1234,7 +1688,8 @@ def fallback(gem: Gemini, exa: Exa, acc: dict, names: dict, empty_groups: list[s
         cands.append({**c, "found_by": "company_website", "group_hint": ""})
     text, chunks, supports = gem.grounded(FALLBACK_PROMPT.format(
         since=since, name=acc["display_name"], domain=site, country=acc["country"], topics=desc))
-    items = (parse_json(text) or {}).get("items") or []
+    items = (parse_json(text) or {}).get("items")
+    items = [it for it in items if isinstance(it, dict)] if isinstance(items, list) else []
     used: set[int] = set()
     for it in items[:15]:
         headline = clean(it.get("headline"))
@@ -1273,6 +1728,30 @@ def grounded_link(item: dict, chunks: list[dict], supports: list[dict], used: se
     return ""
 
 
+def page_check(exa: "Exa", items: list[dict], dropped: list[dict]) -> list[dict]:
+    """Each row's page fetched again (Exa contents, about USD 0.001 a page)
+    and its evidence sentence looked for on it. A page that reads and lacks
+    the sentence drops the row; a page that cannot be read keeps it, marked."""
+    if not items:
+        return items
+    pages = exa.contents([it["url"] for it in items])
+    out = []
+    for it in items:
+        text = pages.get(norm_url(it["url"]))
+        if text is None and exa.meter.at_hard_cap():
+            dropped.append({**it, "title": it["headline"], "stage": "page_check", "reason": "skipped_cap (not checked)"})
+        elif text is None or len(text) < 200:
+            it["page_check"] = "page not readable"
+            out.append(it)
+        elif is_verbatim(it.get("evidence", ""), text):
+            it["page_check"] = "evidence on page"
+            out.append(it)
+        else:
+            dropped.append({**it, "title": it["headline"], "stage": "page_check",
+                            "reason": "evidence_not_on_page"})
+    return out
+
+
 def check_link(url: str) -> str:
     """F5: only "page not found" (404/410) is broken. Anything else that is not
     a success - a refused method, a blocked bot, a server error, a timeout -
@@ -1284,13 +1763,7 @@ def check_link(url: str) -> str:
         # Some servers refuse a streamed request; ask once more, plainly.
         # Streamed and closed unread: a plain GET downloads the whole body,
         # which hung a test run on one large file.
-        try:
-            r = requests.get(url, headers={**UA, "Accept": "text/html"}, timeout=(10, 20),
-                             allow_redirects=True, stream=True)
-            status = r.status_code
-            r.close()
-        except requests.RequestException as exc:
-            status = type(exc).__name__
+        _final, status = safe_get(url, {**UA, "Accept": "text/html"})
     if isinstance(status, int):
         if status < 400:
             return "ok"
@@ -1322,12 +1795,108 @@ def _same_event_groups(gem: Gemini, items: list[dict], ids: list[int]) -> list[l
     res = gem.json(MERGE_SYSTEM + UNTRUSTED, "Items:\n" + items_json(
         [{"id": n, "event_date": items[i]["event_date"], "headline": items[i]["headline"],
           "summary": items[i].get("summary", "")[:160]} for n, i in enumerate(ids)])) or {}
+    raw = res.get("groups") if isinstance(res.get("groups"), list) else []
     groups = []
-    for group in res.get("groups") or []:
+    for group in raw:
+        if not isinstance(group, list):
+            continue
         local = sorted({int(x) for x in group if str(x).isdigit() and int(x) < len(ids)})
         if len(local) > 1:
             groups.append([ids[n] for n in local])
     return groups
+
+
+_AMOUNT = re.compile(r"(\d+(?:[.,]\d+)?)\s*(trillion|tn|兆|billion|bn|十億)", re.IGNORECASE)
+_SCALE = {"trillion": 1e12, "tn": 1e12, "兆": 1e12, "billion": 1e9, "bn": 1e9, "十億": 1e9}
+
+
+def big_amounts(text: str) -> set[int]:
+    """Amounts of a billion or more, as numbers, whatever the wording:
+    "¥1tn", "1 trillion yen" and "1兆円" are all 10^12."""
+    out = set()
+    for m in _AMOUNT.finditer(text or ""):
+        try:
+            out.add(int(float(m.group(1).replace(",", "")) * _SCALE[m.group(2).lower()]))
+        except (ValueError, KeyError):
+            continue
+    return out
+
+
+_NOT_PERSON = {"New Zealand", "Chief Executive", "Chief Executive Officer", "Chief Financial Officer",
+               "Chief Risk Officer", "Chief Operating Officer", "Chief Information Officer", "Reserve Bank",
+               "Head Office", "Federal Court", "Group Treasurer"}
+
+
+def person_names(text: str) -> set[str]:
+    """Two or three capitalised words in a row that look like a person's
+    name ("Antonia Watson", "Ben Kelleher")."""
+    out = set()
+    for m in re.finditer(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b", text or ""):
+        words = m.group(0).split()
+        # Every pair of neighbouring words: "Antonia Watson Exits" holds "Antonia Watson".
+        for a, b in zip(words, words[1:]):
+            name = "%s %s" % (a, b)
+            if name not in _NOT_PERSON and not any(w in _COMPANY_WORDS for w in name.lower().split()):
+                out.add(name)
+    return out
+
+
+def collapse_certain(items: list[dict]) -> list[dict]:
+    """Reports that are certainly one event, merged before any model call
+    (v4 batch 1): the same evidence sentence (one press release on two sites,
+    whatever dates the sites give it), or the same large amount within two
+    days (Murata's ¥1tn plan, reported as "1 trillion yen", "¥1tn" and
+    "1兆円"). The earliest report with a working link is kept; the others
+    become its supporting links."""
+    n = len(items)
+    parent = list(range(n))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    by_text: dict[str, int] = {}
+    amounts = [big_amounts(" ".join((it.get("headline") or "", it.get("evidence") or "", it.get("summary") or "")))
+               for it in items]
+    for i, it in enumerate(items):
+        key = norm_text(it.get("evidence") or "")
+        if len(key) >= 30:
+            if key in by_text:
+                parent[find(i)] = find(by_text[key])
+            else:
+                by_text[key] = i
+    people = [person_names(" ".join((it.get("headline") or "", it.get("evidence") or ""))) for it in items]
+    for i in range(n):
+        for j in range(i + 1, n):
+            gap = _days_apart(items[i]["event_date"], items[j]["event_date"])
+            close = gap <= 2
+            if gap <= 10 and amounts[i] & amounts[j]:
+                parent[find(j)] = find(i)
+            # Near-identical headlines on one topic within a week, with the
+            # same figures and acronyms (v4: one Mazda data breach, two outlets).
+            elif gap <= MERGE_MAX_DAYS and TOPIC_TO_GROUP.get(items[i].get("topic")) == \
+                    TOPIC_TO_GROUP.get(items[j].get("topic")) and similar(items[i]["headline"], items[j]["headline"]) >= 0.7 \
+                    and _key_tokens(items[i]["headline"]) == _key_tokens(items[j]["headline"]):
+                parent[find(j)] = find(i)
+            # The same named person in a leadership item within two days: one
+            # appointment or departure (v4 reading: "Antonia Watson to step
+            # down" on 11 June and "Antonia Watson exits" on 12 June).
+            elif close and people[i] & people[j] and TOPIC_TO_GROUP.get(items[i].get("topic")) == "leadership" \
+                    and TOPIC_TO_GROUP.get(items[j].get("topic")) == "leadership":
+                parent[find(j)] = find(i)
+    clusters: dict[int, list[int]] = {}
+    for i in range(n):
+        clusters.setdefault(find(i), []).append(i)
+    out = []
+    for ids in clusters.values():
+        ids.sort(key=lambda i: (items[i].get("link_status", "ok") != "ok", items[i]["event_date"]))
+        keep = dict(items[ids[0]])
+        support = [items[j]["url"] for j in ids[1:]]
+        support += [u for j in ids for u in (items[j].get("supporting_urls") or "").split(" | ") if u]
+        keep["supporting_urls"] = " | ".join(dict.fromkeys(u for u in support if u and u != keep["url"]))
+        out.append(keep)
+    return out
 
 
 def merge_events(gem: Gemini, items: list[dict]) -> list[dict]:
@@ -1338,6 +1907,7 @@ def merge_events(gem: Gemini, items: list[dict]) -> list[dict]:
     group, where most duplicates sit; then across topics over date windows
     (reports of one event are close in date). Groups found by either pass are
     joined."""
+    items = collapse_certain(items)
     if len(items) < 2:
         return items
     parent = list(range(len(items)))
@@ -1384,8 +1954,14 @@ def merge_events(gem: Gemini, items: list[dict]) -> list[dict]:
         if len(ids) <= 2:
             clusters.append(ids)
             continue
-        confirmed = _same_event_groups(gem, items, sorted(ids, key=lambda i: items[i]["event_date"])[:40])
-        grouped = {i for g in confirmed for i in g}
+        confirmed, grouped = [], set()
+        # Groups that overlap would chain events again through a shared item:
+        # an item belongs to the first group that names it (PR review).
+        for g in _same_event_groups(gem, items, sorted(ids, key=lambda i: items[i]["event_date"])[:40]):
+            g = [i for i in g if i not in grouped]
+            if len(g) > 1:
+                confirmed.append(g)
+                grouped.update(g)
         clusters += confirmed + [[i] for i in ids if i not in grouped]
     merged_into: dict[int, int] = {}
     for ids in clusters:
@@ -1452,10 +2028,15 @@ def to_row(acc: dict, it: dict) -> dict:
         "event_headline": it["headline"],
         "event_url": it["url"],
         "event_date": it["event_date"],
-        "event_type": TOPIC_EVENT_TYPE[topic],
+        # A cut, closure, cancellation or sale is not growth, whatever topic it
+        # touches: the dashboard scores "expansion" and "hiring" as growth (#16).
+        "event_type": "restructuring" if it.get("direction") == "reduction" and topic != "financial_performance"
+        else TOPIC_EVENT_TYPE[topic],
         "signal_categories": topic,
         "matched_keywords": TOPIC_TO_GROUP[topic],
-        "event_summary": it.get("summary", ""),
+        # The date note is shown where the card shows text (#10): the dashboard
+        # has no column for it.
+        "event_summary": (it.get("summary", "") + (" [Date: %s]" % it["date_note"] if it.get("date_note") else "")).strip(),
         "source_publisher": it.get("publisher", ""),
         "relevance_confidence": it.get("confidence", ""),
         "publication_date": it.get("publication_date", ""),
@@ -1464,6 +2045,7 @@ def to_row(acc: dict, it: dict) -> dict:
         "link_status": it.get("link_status", ""),
         "found_by": it.get("found_by", ""),
         "date_note": it.get("date_note", ""),
+        "page_check": it.get("page_check", ""),
     }
 
 
@@ -1486,6 +2068,7 @@ def fetch_account(acc: dict, args, out_root: Path, exa_key: str) -> dict:
     meter = Meter()
     meter.cap_usd = args.cap_usd
     acc_dir = out_root / acc["account_slug"]
+    meter.persist(acc_dir / "spend.json")
     raw = acc_dir / "raw"
     exa = Exa(exa_key, meter, raw)
     gem = Gemini(meter)
@@ -1494,6 +2077,8 @@ def fetch_account(acc: dict, args, out_root: Path, exa_key: str) -> dict:
     started = time.time()
 
     names = local_names(gem, acc)
+    # The names it is known by, for the checks that ask whether a text names it.
+    acc = {**acc, "aliases": [names["english"], *names["local"], acc.get("search_name", "")]}
     print("  %s names: %s / local %s" % (acc["account_slug"], names["english"], names["local"]), flush=True)
 
     cands = collect(acc, names, exa, meter, raw, since, args.max_results)
@@ -1503,7 +2088,7 @@ def fetch_account(acc: dict, args, out_root: Path, exa_key: str) -> dict:
     # N11: social posts are not sources.
     for c in [c for c in cands if is_social(c["url"])]:
         dropped.append({**c, "stage": "search", "reason": "social_post"})
-    cands = dedupe_candidates([c for c in cands if not is_social(c["url"])])
+    cands = dedupe_candidates([c for c in cands if not is_social(c["url"])], dropped)
     after_dedupe = len(cands)
     cands = triage(gem, acc, cands, dropped)
     after_triage = len(cands)
@@ -1526,12 +2111,9 @@ def fetch_account(acc: dict, args, out_root: Path, exa_key: str) -> dict:
     # N1: headline, date and evidence read once more against the linked page.
     kept = headline_check(gem, acc, kept, dropped)
 
-    # H5: news mainly about another account of the group that is one of the
-    # 220 (a subsidiary, a sister company) is that account's news, not this
-    # one's: the dashboard does not read belongs_to, so it would show as this
-    # account's own. It is handed over (share_in_unit) and kept off here.
-    kept, handoff = split_other_accounts(acc, kept, dropped)
-    kept = keep_group_news_that_covers(acc, kept, dropped)
+    # The evidence sentence must be on the linked page as it is today (PR
+    # review: the checks above read the search provider's copy).
+    kept = page_check(exa, kept, dropped)
 
     # Links: only a page that is gone (404/410) drops the row.
     if not args.skip_link_check:
@@ -1540,6 +2122,15 @@ def fetch_account(acc: dict, args, out_root: Path, exa_key: str) -> dict:
         for k in [k for k in kept if k["link_status"].startswith("broken")]:
             dropped.append({**k, "title": k["headline"], "stage": "link_check", "reason": k["link_status"]})
         kept = [k for k in kept if not k["link_status"].startswith("broken")]
+
+    # Every row is checked above before any is handed over, so rows filed
+    # under another account arrive verified.
+    # H5: news mainly about another account of the group that is one of the
+    # 220 (a subsidiary, a sister company) is that account's news, not this
+    # one's: the dashboard does not read belongs_to, so it would show as this
+    # account's own. It is handed over (share_in_unit) and kept off here.
+    kept, handoff = split_other_accounts(acc, kept, dropped)
+    kept = keep_group_news_that_covers(acc, kept, dropped, names)
 
     return {"acc": acc, "meter": meter, "gem": gem, "since": since, "dropped": dropped, "kept": kept,
             "names": names, "started": started, "found_counts": found_counts, "after_dedupe": after_dedupe,
@@ -1562,12 +2153,79 @@ def split_other_accounts(acc: dict, kept: list[dict], dropped: list[dict]) -> tu
     for it in kept:
         name = others.get((it.get("about_account") or "").casefold())
         if name:
+            # Recorded as moved only once the other account has it
+            # (share_in_unit); until then it is not lost (#12).
             handoff.append(it)
-            dropped.append({**it, "title": it["headline"], "stage": "routing",
-                            "reason": "belongs_to_other_account (%s)" % name})
         else:
             own.append(it)
     return own, handoff
+
+
+def handoff_order(states: list[dict]) -> list[dict]:
+    """The unit's accounts in the order they are written: an account only
+    after every account it handed rows to, so a target that then fails can
+    give the rows back before the sender's file exists (review #4). Two
+    accounts handing rows to each other cannot both wait: the one written
+    first keeps its rows meant for the other (marked as about it) rather
+    than risk losing them."""
+    slug_of = {id(st): st["acc"]["account_slug"] for st in states}
+    targets = {id(st): {it.get("_delivered_to") for it in st.get("handoff") or [] if it.get("_delivered_to")}
+               for st in states}
+    order, left = [], list(states)
+    while left:
+        written = {slug_of[id(st)] for st in order}
+        ready = [st for st in left if targets[id(st)] <= written | {slug_of[id(st)]}]
+        if not ready:
+            st = left[0]
+            for it in st.get("handoff") or []:
+                if it.get("_delivered_to") and it["_delivered_to"] not in written:
+                    it["_delivered_to"] = ""
+                    for other in left:
+                        if slug_of[id(other)] != slug_of[id(st)]:
+                            before = len(other["kept"])
+                            other["kept"] = [k for k in other["kept"] if k.get("shared_from") != slug_of[id(st)]
+                                             or norm_url(k["url"]) != norm_url(it["url"])]
+                            other["shared_in"] = max(0, other.get("shared_in", 0) - (before - len(other["kept"])))
+            ready = [st]
+        order.append(ready[0])
+        left.remove(ready[0])
+    return order
+
+
+def finished_has(out_root: Path, slug: str, url: str) -> bool:
+    """Whether an account already finished in this run (a resumed run) has
+    this link in its file."""
+    path = out_root / slug / "google_news.csv"
+    if not slug or not (out_root / slug / "report.json").exists() or not path.exists():
+        return False
+    with path.open(encoding="utf-8-sig") as fh:
+        return any(norm_url(r.get("event_url") or "") == norm_url(url) for r in csv.DictReader(fh))
+
+
+def settle_handoff(state: dict, already_has=None) -> None:
+    """After share_in_unit: rows handed to another account are logged as
+    moved; rows no account took (it failed, or is not in this run) go back
+    on this account, marked as about the subsidiary, and are counted (#12).
+    already_has(slug, url): the target finished earlier in this run (resume)
+    and has the row in its file - delivered then."""
+    slugs = {name.casefold(): slug for name, slug in (state["acc"].get("group_slugs") or {}).items()}
+    for it in state.get("handoff") or []:
+        if not it.get("_delivered_to") and already_has is not None:
+            target = slugs.get((it.get("about_account") or "").casefold(), "")
+            if target and already_has(target, it["url"]):
+                it["_delivered_to"] = target
+        if it.get("_delivered_to"):
+            state["dropped"].append({**it, "title": it["headline"], "stage": "routing",
+                                     "reason": "moved_to_other_account (%s)" % it["_delivered_to"]})
+            continue
+        back = {**it, "belongs_to": "subsidiary"}
+        # On a subsidiary, a row about a sister company comes back only if it
+        # names this account too (review): otherwise it would show as its own.
+        if (state["acc"].get("parent_child_role") or "") == "Child" and \
+                not keep_group_news_that_covers(state["acc"], [back], state["dropped"], state.get("names")):
+            continue
+        state["kept"].append(back)
+        state["handoff_undelivered"] = state.get("handoff_undelivered", 0) + 1
 
 
 COUNTRY_WORDS = {
@@ -1586,25 +2244,55 @@ def _words(name: str) -> set[str]:
     return {w for w in re.findall(r"[a-z]+", (name or "").lower()) if len(w) > 3 and w not in _NAME_FILLER}
 
 
-def keep_group_news_that_covers(acc: dict, kept: list[dict], dropped: list[dict]) -> list[dict]:
+def _acronym(name: str) -> str:
+    words = [w for w in re.findall(r"[a-z]+", (name or "").lower()) if w not in _NAME_FILLER]
+    return "".join(w[0] for w in words)
+
+
+def subsidiary_signs(acc: dict, names: dict | None) -> tuple[list[str], list[str]]:
+    """(words or names that point to this subsidiary, parent names to blank
+    out first). Its own aliases - the short and local names its own search
+    used ("ASB", "CIMB Niaga", "FIFGROUP") - unless they are the parent's
+    name too ("ANZ" for ANZ NZ); words of its own account name not in the
+    parent's; and its country, only when the parent is in another country
+    (Astra and FIF are both Indonesian: "Indonesia" names neither) (#11)."""
+    parents = [(n, c) for n, role, c in acc.get("group_members") or [] if role.startswith("Parent")]
+    parent_text = " ".join(n.lower() for n, _ in parents)
+    parent_acronyms = {_acronym(n) for n, _ in parents}
+    signs = set()
+    for alias in [(names or {}).get("english", ""), *((names or {}).get("local") or [])]:
+        a = " ".join(alias.lower().split())
+        if a and a not in parent_text and a.replace(" ", "") not in parent_acronyms:
+            signs.add(a)
+    own_words = _words(acc["display_name"]) - set().union(*(_words(n) for n, _ in parents)) if parents \
+        else _words(acc["display_name"])
+    signs |= own_words
+    other_country = all(c and c != acc.get("country") for _, c in parents)
+    if other_country:
+        signs |= set(COUNTRY_WORDS.get(acc.get("country", ""), []))
+    return sorted(signs), [n for n, _ in parents]
+
+
+def keep_group_news_that_covers(acc: dict, kept: list[dict], dropped: list[dict],
+                                names: dict | None = None) -> list[dict]:
     """H5 / N3, enforced: on a subsidiary, a row stays only when the article
-    names the subsidiary - its country or a word of its own name, once the
-    parent's name is taken out (the parent may be "Australia and New Zealand
-    Banking Group") - or comes from a site of the subsidiary's country. The
-    model's own tag is not relied on: the v3 runs still had ANZ Group's
-    Worldline Australia and Suncorp stories (tagged group-wide) and a group
-    KnowledgeIQ contract (tagged as NZ's own) on ANZ New Zealand. Rows the
-    parent handed over (share_in_unit, after this) are about the subsidiary
-    by the parent's check and are not filtered here."""
+    names the subsidiary (subsidiary_signs), once the parent's name is taken
+    out (the parent may be "Australia and New Zealand Banking Group"), or
+    comes from a site of the subsidiary's country when the parent is in
+    another country. The model's own tag is not relied on: the v3 runs had
+    ANZ Group's Worldline Australia and Suncorp stories (tagged group-wide)
+    and a group KnowledgeIQ contract (tagged as NZ's own) on ANZ New Zealand.
+    Rows the parent hands over (share_in_unit, after this) are about the
+    subsidiary by the parent's check and are not filtered here."""
     if (acc.get("parent_child_role") or "") != "Child":
         return kept
-    parents = [name for name, role, _c in acc.get("group_members") or [] if role.startswith("Parent")]
-    own = (_words(acc["display_name"]) - set().union(*(_words(p) for p in parents))) if parents else _words(acc["display_name"])
-    signs = set(COUNTRY_WORDS.get(acc.get("country", ""), [])) | own
+    signs, parents = subsidiary_signs(acc, names)
     tld = "." + (acc.get("country") or "").lower()
+    by_site = len(tld) == 3 and all(c and c != acc.get("country")
+                                    for _n, role, c in acc.get("group_members") or [] if role.startswith("Parent"))
     out = []
     for it in kept:
-        if len(tld) == 3 and host(it.get("url", "")).endswith(tld):
+        if by_site and host(it.get("url", "")).endswith(tld):
             out.append(it)
             continue
         text = " ".join((it.get("text") or "", it.get("evidence") or "", it.get("headline") or "",
@@ -1612,7 +2300,7 @@ def keep_group_news_that_covers(acc: dict, kept: list[dict], dropped: list[dict]
         for name in parents:
             text = text.replace(name.lower(), " ")
             text = re.sub(re.escape(re.sub(r"\s+(group|ltd\.?|limited)$", "", name.lower())), " ", text)
-        if any(re.search(r"\b%s\b" % re.escape(w), text) for w in signs):
+        if any(re.search(r"(?<![a-z0-9])%s(?![a-z0-9])" % re.escape(w), text) for w in signs):
             out.append(it)
         else:
             dropped.append({**it, "title": it["headline"], "stage": "routing",
@@ -1633,6 +2321,7 @@ def share_in_unit(states: list[dict]) -> None:
             target = by_name.get((it.get("about_account") or "").casefold())
             if target is None or target is s:
                 continue
+            it["_delivered_to"] = target["acc"]["account_slug"]
             if any(norm_url(k["url"]) == norm_url(it["url"]) for k in target["kept"]):
                 continue
             target["kept"].append({**it, "belongs_to": "account", "about_account": "",
@@ -1720,6 +2409,7 @@ def finish_account(state: dict, args, out_root: Path) -> dict:
         "kept_new": len(kept),
         "found_by_fallback": state["fallback_found"],
         "shared_from_parent": state["shared_in"],
+        "handoff_undelivered": state.get("handoff_undelivered", 0),
         "carried_from_previous": len(previous),
         "history_from": history_from,
         "previous_rows_ignored_unvalidated": ignored_previous,
@@ -1739,7 +2429,10 @@ def finish_account(state: dict, args, out_root: Path) -> dict:
         "grounded_calls": meter.grounded_calls,
         "grounded_usd": round(meter.grounded_usd(), 4),
         "total_usd": round(meter.total_usd(), 4),
-        "capped": "yes" if meter.capped else "no",
+        # "capped": the USD cap itself was reached; searching stops earlier,
+        # at SEARCH_SHARE of it, which is reported on its own.
+        "capped": "yes" if meter.at_hard_cap() else "no",
+        "searching_stopped_early": "yes" if meter.capped else "no",
         "searches_skipped_at_cap": meter.skipped_cap,
         "minutes": round((time.time() - state["started"]) / 60, 1),
         "errors": len(meter.errors),
@@ -1747,6 +2440,19 @@ def finish_account(state: dict, args, out_root: Path) -> dict:
     }
     write_json(acc_dir / "report.json", report)
     return report
+
+
+def finished_report(path: Path) -> dict | None:
+    """An account's report if it finished properly, else None (fetch it)."""
+    try:
+        rep_ = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(rep_, dict) or str(rep_.get("error_samples", "")).startswith("FAILED"):
+        return None
+    if int(rep_.get("rows_written") or 0) == 0 and int(rep_.get("errors") or 0) > 0:
+        return None
+    return rep_
 
 
 def units_of(accounts: list[dict]) -> list[list[dict]]:
@@ -1787,7 +2493,9 @@ def read_accounts(path: Path) -> list[dict]:
         g = clean(r.get("parent_child_group"))
         r["group_members"] = [(clean(o.get("account_name")), clean(o.get("parent_child_role")), clean(o.get("country")).upper())
                               for o in rows if g and o is not r and clean(o.get("parent_child_group")) == g]
-    return [r for r in rows if r["domain"]]
+        r["group_slugs"] = {clean(o.get("account_name")): o["account_slug"]
+                            for o in rows if g and o is not r and clean(o.get("parent_child_group")) == g}
+    return rows
 
 
 def main() -> None:
@@ -1858,12 +2566,20 @@ def main() -> None:
                 unit_reports.append(failed_report(acc, exc))
         if len(states) > 1:
             share_in_unit(states)
-        for state in states:
+        # Review #4: the accounts that receive handed-over news are finished
+        # first. If one of them fails, what was handed to it goes back to the
+        # sender before the sender's file is written - never lost between two.
+        for state in handoff_order(states):
+            settle_handoff(state, already_has=lambda slug, url: finished_has(out_root, slug, url))
             acc = state["acc"]
             try:
                 rep = finish_account(state, args, out_root)
             except Exception as exc:  # noqa: BLE001
                 rep = failed_report(acc, exc)
+                for other in states:
+                    for it in other.get("handoff") or []:
+                        if it.get("_delivered_to") == acc["account_slug"]:
+                            it["_delivered_to"] = ""
             unit_reports.append(rep)
         for rep in unit_reports:
             print("  %s -> %s rows, %s new, cost USD %s, errors %s" % (
@@ -1875,22 +2591,34 @@ def main() -> None:
 
     units = units_of(accounts)
     if args.resume:
-        # A unit is kept only when all of its accounts finished, so a parent
-        # and its subsidiary are still routed together.
-        def finished(acc):
-            return (out_root / acc["account_slug"] / "report.json").exists()
-        done = [u for u in units if all(finished(a) for a in u)]
-        for u in done:
-            for a in u:
-                reports.append(json.loads((out_root / a["account_slug"] / "report.json").read_text(encoding="utf-8")))
-        units = [u for u in units if u not in done]
-        counter[0] = sum(len(u) for u in done)
+        # Only the accounts not finished are fetched (#7): a finished account
+        # may already be live on the platform, and fetching it again would pay
+        # twice and rewrite a file that no longer matches what was loaded.
+        # Finished means a readable report and not "0 rows because a service
+        # was down" (#8).
+        done_reports = {}
+        for a in accounts:
+            rep_ = finished_report(out_root / a["account_slug"] / "report.json")
+            if rep_ is not None:
+                done_reports[a["account_slug"]] = rep_
+        reports.extend(done_reports.values())
+        units = [[a for a in u if a["account_slug"] not in done_reports] for u in units]
+        units = [u for u in units if u]
+        counter[0] = len(done_reports)
         print("Resuming: %d account(s) already done, %d to fetch" % (counter[0], sum(len(u) for u in units)), flush=True)
+    # An account without a website domain cannot be searched; it is reported
+    # as failed (its live news stays), not left out without a word.
+    for u in units:
+        for a in [a for a in u if not a["domain"]]:
+            reports.append(failed_report(a, RuntimeError("no website domain in the account list")))
+    units = [[a for a in u if a["domain"]] for u in units]
+    units = [u for u in units if u]
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
         list(pool.map(one, units))
     order = {a["account_slug"]: n for n, a in enumerate(accounts)}
     reports.sort(key=lambda r: order.get(r["account_slug"], 0))
 
+    write_json(out_root / "run_report.json", reports)
     cols = list(dict.fromkeys(k for r in reports for k in r))
     write_csv(out_root / "run_report.csv", reports, cols)
     failed = [r["account_slug"] for r in reports if str(r.get("error_samples", "")).startswith("FAILED")]

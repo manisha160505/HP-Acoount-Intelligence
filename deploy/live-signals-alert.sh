@@ -23,8 +23,14 @@ Running deploy/live-signals-monthly.sh again this month resumes the run."
 
 if [[ -n "${LIVE_SIGNALS_WEBHOOK_URL:-}" ]]; then
     payload="$(printf '%s\n%s' "*$SUBJECT*" "$TEXT" | head -c 3500 | tr '\t\r' '  ' | tr -d '\000-\010\013\014\016-\037' | sed 's/\\/\\\\/g; s/"/\\"/g' | awk '{printf "%s\\n", $0}')"
-    curl -fsS -m 60 -H 'Content-Type: application/json' -d "{\"text\": \"$payload\"}" "$LIVE_SIGNALS_WEBHOOK_URL" >/dev/null
-    exit $?
+    # The webhook URL carries its secret token: given to curl through a file
+    # only this user can read, never on the command line.
+    cfg="$(mktemp)"
+    printf 'url = "%s"\n' "$LIVE_SIGNALS_WEBHOOK_URL" >"$cfg"
+    curl -fsS -m 60 -K "$cfg" -H 'Content-Type: application/json' -d "{\"text\": \"$payload\"}" >/dev/null
+    rc=$?
+    rm -f "$cfg"
+    exit $rc
 fi
 if [[ -n "${SMTP_HOST:-}" && -n "${LIVE_SIGNALS_REPORT_TO:-}" ]]; then
     FROM="${SMTP_FROM:-${SMTP_USER:-}}"
