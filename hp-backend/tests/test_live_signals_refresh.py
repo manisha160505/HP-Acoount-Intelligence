@@ -262,10 +262,11 @@ def test_a_webhook_error_does_not_print_the_url(monkeypatch):
     assert "SECRET" not in out and out == "webhook failed: ConnectionError"
 
 
-def test_a_resume_reuses_a_fetch_that_kept_rows_despite_an_error(tmp_path):
+def test_a_resume_reuses_a_fetch_that_kept_rows_despite_an_error(tmp_path, monkeypatch):
     # Its rows are paid for and it counts as finished; only a fetch that kept
     # nothing is fetched again (scenario test: ..._kept_none_is_retried).
     import argparse
+    monkeypatch.setattr(fetch, "Gemini", lambda _meter: object())   # no API key in CI
     acc = {"account_slug": "A", "search_name": "A"}
     (tmp_path / "A").mkdir()
     (tmp_path / "A" / fetch.FETCHED).write_text(json.dumps({"kept": [{"url": "u"}], "errors": ["exa: HTTP 500"]}))
