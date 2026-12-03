@@ -52,7 +52,9 @@ ExecStart=$REPO/deploy/live-signals-monthly.sh
 TimeoutStartSec=12h
 # On a timeout systemd stops the script, but a container it started would keep
 # running with the lock released; remove every container of this job.
-ExecStopPost=/bin/sh -c 'docker ps -q --filter label=hp-live-signals=1 | xargs -r docker rm -f'
+# Only this run's containers (labelled with its invocation id), never a
+# load or rollback started by hand.
+ExecStopPost=/bin/sh -c 'docker ps -q --filter label=hp-live-signals=\$\$INVOCATION_ID | xargs -r docker rm -f'
 EOF
 
 sudo tee /etc/systemd/system/hp-live-signals-alert.service >/dev/null <<EOF

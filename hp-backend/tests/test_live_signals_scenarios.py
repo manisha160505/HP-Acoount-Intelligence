@@ -1576,3 +1576,85 @@ def test_a_site_path_is_not_part_of_the_headline():
     assert "navigation path" in Path(fetch.__file__).read_text(encoding="utf-8")
     assert re.sub(pat, "", "News > Regarding the demonstration with AVILEN", flags=re.IGNORECASE) == \
         "Regarding the demonstration with AVILEN"
+
+
+
+# --- fourth review ------------------------------------------------------------------
+
+def test_close_to_training_and_debt_restructuring_are_not_cuts():
+    for h in ("Murata to invest close to 100bn yen in new plant", "Penang site is close to full capacity, to be expanded",
+              "400 employees will go through AI training", "Mazda completes debt restructuring and expands plant"):
+        assert not fetch.is_cut(h), h
+    for h in ("Plant to close to consolidate production in Japan", "ANZ to close to 1,000 ATMs",
+              "Bank to close to 30 per cent of branches", "Westpac to close to 20 regional branches",
+              "300 jobs to go to Manila", "500 roles will go to India", "Bank to close to 40 branches",
+              "Mazda restructures workforce amid debt concerns",
+              "400 ANZ roles to be impacted on company restructure, will be shifted offshore",
+              "ANZ restructures tech division, putting more than 100 New Zealand jobs at risk",
+              "Mazda to close Hofu plant", "200 jobs will go at the Hamilton site"):
+        assert fetch.is_cut(h), h
+
+
+def test_the_and_spelling_of_the_parent_name_is_caught_too():
+    acc = {"account_slug": "ANZ_HOLDINGS_NEW_ZEALAND_LIMITED", "display_name": "ANZ HOLDINGS (NEW ZEALAND) LIMITED",
+           "country": "NZ", "parent_child_role": "Child",
+           "group_members": [("AUSTRALIA AND NEW ZEALAND BANKING GROUP LTD", "Parent", "AU")]}
+    rows = [{"url": "https://x.com/%d" % n, "headline": "h", "evidence": "%s Banking Group reported results." % name,
+             "summary": "", "text": ""} for n, name in enumerate(("Australia and New Zealand", "Australia & New Zealand"))]
+    dropped = []
+    assert fetch.keep_group_news_that_covers(acc, rows, dropped) == [] and len(dropped) == 2
+
+
+def test_a_merge_keeps_a_cut():
+    ev = "Mazda will close its Hofu engine line next year, the company said."
+    items = [{"url": "https://a.com/1", "headline": "Mazda reorganises Hofu", "evidence": ev, "event_date": "2026-05-01",
+              "topic": "facility_manufacturing_expansion", "direction": "neutral"},
+             {"url": "https://b.com/2", "headline": "Mazda to close Hofu engine line", "evidence": ev,
+              "event_date": "2026-05-01", "topic": "facility_manufacturing_expansion", "direction": "reduction"}]
+    out = fetch.collapse_certain(items)
+    assert len(out) == 1 and out[0]["direction"] == "reduction"
+    assert fetch.signal_type(out[0]["topic"], out[0]["direction"], out[0]["headline"]) == "restructuring"
+
+
+def test_two_group_accounts_with_one_name_get_unique_labels(tmp_path):
+    p = tmp_path / "accounts.csv"
+    p.write_text("account_slug,account_name,sales_territory_name,country,domain,parent_child_group,parent_child_role\n"
+                 "WESTPAC_AU,WESTPAC BANKING CORPORATION,WESTPAC BANKING CORPORATION - AU,AU,westpac.com.au,Westpac Group,Parent\n"
+                 "WESTPAC_NZ,WESTPAC BANKING CORPORATION,WESTPAC BANKING CORPORATION - NZ,NZ,westpac.co.nz,Westpac Group,Child\n",
+                 encoding="utf-8")
+    au, nz = fetch.read_accounts(p)
+    assert au["group_label"].endswith("- AU") and nz["group_label"].endswith("- NZ")
+    assert nz["group_members"] == [("WESTPAC BANKING CORPORATION - AU", "Parent", "AU")]
+    assert au["group_members"] == [("WESTPAC BANKING CORPORATION - NZ", "Child", "NZ")]
+    # The parent hands NZ's own news to NZ by its label (the direction the
+    # pipeline uses); a story the parent files under its own name stays put.
+    states = [{"acc": au, "kept": [], "shared_in": 0,
+               "handoff": [{"url": "https://w.com/nz", "about_account": "WESTPAC BANKING CORPORATION - NZ"},
+                           {"url": "https://w.com/au", "about_account": "WESTPAC BANKING CORPORATION - AU"}]},
+              {"acc": nz, "kept": [], "handoff": [], "shared_in": 0}]
+    fetch.share_in_unit(states)
+    assert [k["url"] for k in states[1]["kept"]] == ["https://w.com/nz"] and states[0]["kept"] == []
+
+
+
+def test_a_merge_does_not_take_a_cut_from_a_label_alone():
+    ev = "Mazda will expand its Hofu plant next year, the company said."
+    items = [{"url": "https://a.com/1", "headline": "Mazda to expand Hofu plant", "evidence": ev,
+              "event_date": "2026-05-01", "topic": "facility_manufacturing_expansion", "direction": "growth"},
+             {"url": "https://b.com/2", "headline": "Mazda Hofu plant news", "evidence": ev, "event_date": "2026-05-01",
+              "topic": "facility_manufacturing_expansion", "direction": "reduction"}]
+    assert fetch.collapse_certain(items)[0]["direction"] == "growth"
+
+
+def test_a_fetch_that_kept_rows_is_reused_and_finished_one_that_kept_none_is_retried(tmp_path):
+    import argparse
+    acc = {"account_slug": "A", "search_name": "A"}
+    (tmp_path / "A").mkdir()
+    saved = tmp_path / "A" / fetch.FETCHED
+    saved.write_text(json.dumps({"kept": [], "errors": ["exa: HTTP 500"]}))
+    assert fetch.load_fetched(acc, argparse.Namespace(cap_usd=2.0), tmp_path) is None
+    rep = tmp_path / "A" / "report.json"
+    rep.write_text(json.dumps({"kept_new": 73, "errors": 1, "error_samples": "gemini: unreadable JSON"}))
+    assert fetch.finished_report(rep) is not None
+    rep.write_text(json.dumps({"kept_new": 0, "errors": 5, "error_samples": "exa: HTTP 500"}))
+    assert fetch.finished_report(rep) is None

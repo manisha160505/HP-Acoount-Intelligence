@@ -32,6 +32,7 @@ case "$out" in
     name="${out#*--out /runs/}"; mkdir -p "$FAKE_RUNS/${name%% *}"
     exit "${FAKE_FETCH_EXIT:-0}" ;;
   *"load_news.py load"*) exit "${FAKE_LOAD_EXIT:-0}" ;;
+  *report.py*) exit "${FAKE_REPORT_EXIT:-0}" ;;
 esac
 exit 0
 """
@@ -62,7 +63,8 @@ def job(tmp_path):
         env = {**os.environ, "HOME": posix(home), "FAKE_LOG": posix(log), "FAKE_RUNS": posix(runs),
                "PATH": posix(bin_dir) + os.pathsep + os.environ.get("PATH", ""), **extra}
         for key in ("LIVE_SIGNALS_DRY_RUN", "LIVE_SIGNALS_NEW_RUN", "LIVE_SIGNALS_ROLLBACK", "LIVE_SIGNALS_REFRESH",
-                    "LIVE_SIGNALS_ACCEPT_FAILED", "LIVE_SIGNALS_LOAD_ARGS"):
+                    "LIVE_SIGNALS_ACCEPT_FAILED", "LIVE_SIGNALS_LOAD_ARGS", "LIVE_SIGNALS_ACCOUNTS",
+                    "INVOCATION_ID"):
             if key not in extra:
                 env.pop(key, None)
         p = subprocess.run([BASH, posix(SCRIPT)], env=env, capture_output=True, text=True, timeout=60, check=False)
@@ -134,3 +136,54 @@ def test_a_month_can_be_closed_with_a_known_failing_account_and_force_passed(job
     assert code == 2 and not (runs / MONTH / ".complete").exists()
     code, calls, _ = run(FAKE_LOAD_EXIT="2", LIVE_SIGNALS_ACCEPT_FAILED="1", LIVE_SIGNALS_LOAD_ARGS="--force")
     assert "--force" in calls[1] and (runs / MONTH / ".complete").exists()
+
+
+
+def test_a_month_the_report_flags_is_not_closed(job):
+    # Fourth review, must-fix 1: every search failed, the old rows loaded fine,
+    # the report says INCOMPLETE (exit 2) - the month stays open for a rerun.
+    run, runs = job
+    code, _calls, _ = run(FAKE_REPORT_EXIT="2")
+    assert code == 2 and not (runs / MONTH / ".complete").exists()
+    code, calls, _ = run()
+    assert "--resume" in calls[0]                       # the rerun retries, not "already done"
+    assert (runs / MONTH / ".complete").exists()
+
+
+def test_one_account_can_be_rolled_back(job):
+    run, _runs = job
+    code, calls, _ = run(LIVE_SIGNALS_ROLLBACK="run_202612", LIVE_SIGNALS_ACCOUNTS="ANZ_NZ")
+    assert code == 0 and calls == ["/opt/live_signals/load_news.py rollback /runs/run_202612 --wait 240 --accounts ANZ_NZ"]
+
+
+def test_the_timeout_cleanup_removes_only_its_own_containers():
+    script = SCRIPT.read_text(encoding="utf-8")
+    unit = (REPO / "deploy" / "install-live-signals-timer.sh").read_text(encoding="utf-8")
+    assert '--label "hp-live-signals=${INVOCATION_ID:-manual}"' in script
+    assert "label=hp-live-signals=\\$\\$INVOCATION_ID" in unit
+
+
+
+def test_accept_failed_never_closes_a_month_whose_load_broke(job):
+    run, runs = job
+    code, _calls, _ = run(FAKE_LOAD_EXIT="1", LIVE_SIGNALS_ACCEPT_FAILED="1")
+    assert code == 2 and not (runs / MONTH / ".complete").exists()
+
+
+def test_accounts_outside_a_rollback_are_refused_not_ignored(job):
+    run, _runs = job
+    code, calls, out = run(LIVE_SIGNALS_ACCOUNTS="ANZ_NZ")
+    assert code == 1 and calls == [] and "ROLLBACK only" in out
+
+
+def test_account_names_are_not_expanded_as_files(job):
+    run, _runs = job
+    _code, calls, _ = run(LIVE_SIGNALS_ROLLBACK="run_202612", LIVE_SIGNALS_ACCOUNTS="*")
+    assert calls == ["/opt/live_signals/load_news.py rollback /runs/run_202612 --wait 240 --accounts *"]
+
+
+
+def test_rollback_accounts_may_be_comma_separated(job):
+    run, _runs = job
+    _code, calls, _ = run(LIVE_SIGNALS_ROLLBACK="run_202612", LIVE_SIGNALS_ACCOUNTS="A,B")
+    assert calls == ["/opt/live_signals/load_news.py rollback /runs/run_202612 --wait 240 --accounts A B"]

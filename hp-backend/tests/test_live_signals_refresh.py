@@ -225,3 +225,48 @@ def test_social_posts_and_publisher_names():
     assert fetch.strip_publisher("Ben Kelleher named as ANZ NZ's new CEO - BusinessDesk") == \
         "Ben Kelleher named as ANZ NZ's new CEO"
     assert fetch.TOPIC_EVENT_TYPE["capex_growth_investment"] == "expansion"  # N8
+
+
+
+# --- fourth review: a month whose searches all failed is not a success --------------
+
+def test_a_month_where_every_search_failed_is_reported_as_failed(tmp_path):
+    import report as rpt
+    run = tmp_path / "run_202612"
+    run.mkdir()
+    reports = [{"account_slug": "ACC_%03d" % i, "rows_written": 30, "kept_new": 0, "errors": 5,
+                "error_samples": "exa: HTTP 500", "total_usd": 0.1} for i in range(220)]
+    (run / "run_report.json").write_text(json.dumps(reports))
+    manifest = [{"account_slug": r["account_slug"], "result": "loaded"} for r in reports]
+    manifest[0]["other_live_files"] = ["f9"]
+    manifest[1]["forced"] = True
+    (run / "load_manifest.json").write_text(json.dumps(manifest))
+    (run / "refresh_run.json").write_text(json.dumps({"status": "SUCCEEDED"}))
+    text, failed = rpt.internal_report(run, False, 0)
+    assert failed and "INCOMPLETE FETCH" in text and "ACC_219" in text
+    assert "CHECK BY HAND" in text and "ACC_000 (f9)" in text and "SIZE CHECK OVERRIDDEN" in text
+    # one account with new rows and no trouble is not flagged
+    assert rpt.fetch_incomplete([{"account_slug": "X", "kept_new": 4, "errors": 0}]) == []
+
+
+def test_a_webhook_error_does_not_print_the_url(monkeypatch):
+    import report as rpt
+    import requests
+
+    def boom(url, **_kw):
+        raise requests.ConnectionError("cannot reach %s" % url)
+    monkeypatch.setattr(rpt.requests, "post", boom)
+    monkeypatch.delenv("SMTP_HOST", raising=False)
+    monkeypatch.setenv("LIVE_SIGNALS_WEBHOOK_URL", "https://hooks.example.com/SECRET-TOKEN")
+    out = rpt.send("s", "t")
+    assert "SECRET" not in out and out == "webhook failed: ConnectionError"
+
+
+def test_a_resume_reuses_a_fetch_that_kept_rows_despite_an_error(tmp_path):
+    # Its rows are paid for and it counts as finished; only a fetch that kept
+    # nothing is fetched again (scenario test: ..._kept_none_is_retried).
+    import argparse
+    acc = {"account_slug": "A", "search_name": "A"}
+    (tmp_path / "A").mkdir()
+    (tmp_path / "A" / fetch.FETCHED).write_text(json.dumps({"kept": [{"url": "u"}], "errors": ["exa: HTTP 500"]}))
+    assert fetch.load_fetched(acc, argparse.Namespace(cap_usd=2.0), tmp_path) is not None

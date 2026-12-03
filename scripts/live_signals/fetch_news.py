@@ -500,9 +500,16 @@ def no_event_reason(text: str) -> str:
 
 # Job losses said without a cut word: "400 ANZ roles to be impacted on company
 # restructure, will be shifted offshore", "hundreds of jobs set to be affected".
-_JOB_LOSS = re.compile(r"\b(restructur\w*|offshoring|offshored)\b|\b(shift\w*|mov\w*|send\w*|sent)\b[^.]{0,20}\boffshore\b(?!\s+wind)|"
+# A restructuring is a cut only with jobs, teams or units near it ("debt
+# restructuring" is not; "restructure ... 400 roles" is) - fourth review.
+_RESTRUCTURE = re.compile(r"\brestructur\w*\b", re.IGNORECASE)
+_RESTRUCTURE_OBJECT = re.compile(r"\b(jobs?|roles?|staff|employees?|workers?|workforce|headcount|positions?|teams?|"
+                                 r"divisions?|units?|departments?|redundan\w*|layoffs?|offshor\w*|operations)\b",
+                                 re.IGNORECASE)
+_JOB_LOSS = re.compile(r"\b(offshoring|offshored)\b|\b(shift\w*|mov\w*|send\w*|sent)\b[^.]{0,20}\boffshore\b(?!\s+wind)|"
                        r"\b(jobs?|roles?|positions?|staff|employees|workers)\b[^.]{0,40}\b(affected|impacted|at risk|"
-                       r"lost|axed|slashed|shed|to go|will go|eliminated|made redundant)\b|"
+                       r"lost|axed|slashed|shed|eliminated|made redundant|(to|will) go(?!\s+(through|on|ahead|back|"
+                       r"for|with|beyond)\b))\b|"
                        r"\b(shed\w*|ax(e|es|ed|ing)|slash\w*)\b[^.]{0,30}\b(jobs?|roles?|staff|positions?)\b",
                        re.IGNORECASE)
 
@@ -537,6 +544,14 @@ _REVERSAL = re.compile(r"\b(scrap|abandon|cancel|drop|shelve|withdraw|revers|hal
 # "stops operations at Takahama 3 for inspection": a pause, not a cut.
 _TEMPORARY = re.compile(r"\b(inspection|maintenance|temporar\w*|typhoon|earthquake|outage|refuel\w*|safety checks?|"
                         r"strike|holiday|shortage|cyber\w*|hack\w*|ransomware)\b", re.IGNORECASE)
+# "close to" meaning nearness: an amount or a level follows (fourth review).
+_CLOSE_TO_NEAR = re.compile(
+    r"\s+to\s+(?:(?:about|around|some|nearly|almost)\s+)?(?:"
+    r"(?:US\$|A\$|NZ\$|S\$|\$|¥|RM|Rp\.?|€)\s?\d[\d,.]*\s*(?:bn|billion|mn|million|trillion|tn|m)?\b"
+    r"|\d[\d,.]*\s*(?:bn|billion|mn|million|trillion|tn|yen|dollars?|ringgit|rupiah|euros?)\b"
+    r"|\d[\d,.]*\s*(?:%|per\s*cent\b|percent\b)"
+    r"|(?:full|capacity|record|completion|zero|being|reaching|half|double|breaking|finishing|parity)\b"
+    r"|the\s+(?:target|end|top|level|limit|record|mark)\b)", re.IGNORECASE)
 # "closes in on", "closes the gap", "closes higher": not a closure.
 _CLOSE_IDIOM = re.compile(r"\s*(in on|the gap|ranks|higher|lower|up\b|flat|at a|out\b|ahead|watch)", re.IGNORECASE)
 # Cancelling a fee, a recall or a request is not a cut.
@@ -565,6 +580,13 @@ def is_cut(headline: str) -> bool:
         phrase = _phrase_after(text, m.end())
         if word.startswith("clos") and (_CLOSE_DEAL.search(phrase) or _CLOSE_IDIOM.match(text[m.end():])):
             continue
+        near = _CLOSE_TO_NEAR.match(text[m.end():]) if word == "close" else None
+        if near and not (re.search(r"%|per\s*cent|percent", near.group(0), re.IGNORECASE)
+                         and _CUT_OBJECT.search(text[m.end() + near.end():m.end() + near.end() + 25])):
+            # "close to 100bn yen", "close to full capacity": nearness, not a
+            # closure. "to close to consolidate production", "close to 40
+            # branches", "close to 30 per cent of branches" stay cuts.
+            continue
         if word.startswith("shut") and _SHUT_SYSTEMS.search(phrase[:30]):
             continue
         if word.startswith(("cancel", "withdraw", "abandon", "scrap")) and _NOT_CUT_OBJECT.search(phrase):
@@ -572,6 +594,10 @@ def is_cut(headline: str) -> bool:
         return True
     if _JOB_LOSS.search(text):
         return True
+    for m in _RESTRUCTURE.finditer(text):
+        near = text[max(0, m.start() - 50):m.end() + 50]
+        if _RESTRUCTURE_OBJECT.search(near) and not re.search(r"\bdebt\s+restructur", near, re.IGNORECASE):
+            return True
     if _EXIT.search(text) and not _TEMPORARY.search(text):
         return True
     for m in _WEAK_CUT.finditer(text):
@@ -2263,6 +2289,11 @@ def _collapse(items, clusters, log, why) -> list[dict]:
         ids.sort(key=lambda i: (items[i].get("link_status", "ok") not in ("ok", ""), not items[i].get("evidence"),
                                 is_google_news(items[i]["url"]), items[i]["event_date"]))
         keep = dict(items[ids[0]])
+        if any(items[j].get("direction") == "reduction"
+               and is_cut(" ".join((items[j].get("headline") or "", items[j].get("evidence") or ""))) for j in ids):
+            # A cut reported in one of the merged items - and said in its words,
+            # not just labelled by the model - stays a cut (fourth review).
+            keep["direction"] = "reduction"
         support = [items[j]["url"] for j in ids[1:]]
         support += [u for j in ids for u in (items[j].get("supporting_urls") or "").split(" | ") if u]
         keep["supporting_urls"] = " | ".join(dict.fromkeys(u for u in support if u and u != keep["url"]))
@@ -2695,6 +2726,9 @@ def load_fetched(acc: dict, args, out_root: Path) -> dict | None:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    # Nothing kept, with errors or the cap reached: fetched again, so its
+    # failed searches are retried (fourth review); a fetch that kept rows is
+    # reused - it counts as finished and is not paid for twice.
     if not isinstance(data, dict) or (not data.get("kept") and (data.get("errors") or data.get("skipped_cap"))):
         return None
     meter = Meter()
@@ -2847,7 +2881,10 @@ def subsidiary_signs(acc: dict, names: dict | None) -> tuple[list[str], list[str
     name too ("ANZ" for ANZ NZ); words of its own account name not in the
     parent's; and its country, only when the parent is in another country
     (Astra and FIF are both Indonesian: "Indonesia" names neither) (#11)."""
-    parents = [(n, c) for n, role, c in acc.get("group_members") or [] if role.startswith("Parent")]
+    # Group labels may carry the country ("WESTPAC BANKING CORPORATION - AU"),
+    # articles do not: matched on the name alone.
+    parents = [(re.sub(r"\s+-\s+[A-Z]{2}$", "", n), c) for n, role, c in acc.get("group_members") or []
+               if role.startswith("Parent")]
     other_country = all(c and c != acc.get("country") for _, c in parents)
     reviewed = SUBSIDIARY_ALIASES.get(acc.get("account_slug", ""))
     if reviewed is not None:
@@ -2907,8 +2944,10 @@ def keep_group_news_that_covers(acc: dict, kept: list[dict], dropped: list[dict]
         # page, which put ANZ Group's results and its Australian Worldline
         # buyout on ANZ New Zealand (v5 reading, 3 Dec 2026).
         text = " ".join((it.get("evidence") or "", it.get("headline") or "", it.get("title") or "",
-                         it.get("summary") or "")).lower()
+                         it.get("summary") or "")).lower().replace("&", " and ")
+        text = " ".join(text.split())
         for name in parents:
+            name = " ".join(name.replace("&", " and ").split())   # "Australia & New Zealand" (fourth review)
             text = text.replace(name.lower(), " ")
             text = re.sub(re.escape(re.sub(r"\s+(group|ltd\.?|limited)$", "", name.lower())), " ", text)
         if any(re.search(r"(?<![a-z0-9])%s(?![a-z0-9])" % re.escape(w), text) for w in signs):
@@ -2926,7 +2965,7 @@ def share_in_unit(states: list[dict]) -> None:
     the unit (the subsidiary's own CEO, CRO or COO, its results) is filed
     under that account, as its own news. An article found for several of them
     is given one reading."""
-    by_name = {s["acc"]["display_name"].casefold(): s for s in states}
+    by_name = {(s["acc"].get("group_label") or s["acc"]["display_name"]).casefold(): s for s in states}
     for s in states:
         for it in s.get("handoff") or []:
             target = by_name.get((it.get("about_account") or "").casefold())
@@ -3070,10 +3109,8 @@ def finished_report(path: Path) -> dict | None:
         or rep_.get("capped") == "yes" or rep_.get("searching_stopped_early") == "yes"
     if new == 0 and trouble:
         return None
-    if int(rep_.get("errors") or 0) > 0:
-        # Something failed: not finished, whatever was kept. The rerun reuses
-        # the paid search results (fetched.json), so it does not pay twice.
-        return None
+    # New rows with an error are finished, the error shown in the report: a
+    # rerun would pay for the whole account again (fourth review, follow-up).
     return rep_
 
 
@@ -3111,12 +3148,22 @@ def read_accounts(path: Path) -> list[dict]:
         r["country"] = clean(r.get("country")).upper()
     # The other accounts of the same group, named to the model so it can tell
     # a sister company's or the parent's news from this account's (N3).
+    # A name unique within the group: Westpac's AU parent and NZ subsidiary
+    # are both "WESTPAC BANKING CORPORATION", so news the model files under
+    # that name could go to either (fourth review); their territory names
+    # ("... - AU", "... - NZ") tell them apart.
     for r in rows:
         g = clean(r.get("parent_child_group"))
-        r["group_members"] = [(clean(o.get("account_name")), clean(o.get("parent_child_role")), clean(o.get("country")).upper())
-                              for o in rows if g and o is not r and clean(o.get("parent_child_group")) == g]
-        r["group_slugs"] = {clean(o.get("account_name")): o["account_slug"]
-                            for o in rows if g and o is not r and clean(o.get("parent_child_group")) == g}
+        same = [o for o in rows if g and o is not r and clean(o.get("parent_child_group")) == g
+                and clean(o.get("account_name")).casefold() == r["display_name"].casefold()]
+        r["group_label"] = (clean(r.get("sales_territory_name")) or "%s - %s" % (r["display_name"], r["country"])) \
+            if same else r["display_name"]
+    for r in rows:
+        g = clean(r.get("parent_child_group"))
+        group = [o for o in rows if g and o is not r and clean(o.get("parent_child_group")) == g]
+        r["group_members"] = [(o["group_label"], clean(o.get("parent_child_role")), clean(o.get("country")).upper())
+                              for o in group]
+        r["group_slugs"] = {o["group_label"]: o["account_slug"] for o in group}
     return rows
 
 

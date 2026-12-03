@@ -67,6 +67,20 @@ def run_failed(report: list[dict], manifest: list[dict]) -> list[str]:
     return sorted(set(failed))
 
 
+def fetch_incomplete(report: list[dict]) -> list[str]:
+    """Accounts whose fetch found nothing new while searches failed or the
+    cap was reached (fourth review, must-fix 1). Their file still loads -
+    last month's rows carry over - so neither the fetch nor the load fails,
+    and the month looked done. The rule is fetch_news.finished_report's."""
+    out = []
+    for r in report:
+        trouble = int(r.get("errors") or 0) > 0 or int(r.get("searches_skipped_at_cap") or 0) > 0 \
+            or r.get("capped") == "yes" or r.get("searching_stopped_early") == "yes"
+        if int(r.get("kept_new") or 0) == 0 and trouble:
+            out.append(r["account_slug"])
+    return out
+
+
 def load_problems(run_dir: Path, dry_run: bool, load_exit: int | None) -> list[str]:
     """H8: what says the load or the refresh did not work, beyond accounts."""
     problems = []
@@ -104,7 +118,13 @@ def internal_report(run_dir: Path, dry_run: bool = False, load_exit: int | None 
     manifest = {m["account_slug"]: m for m in manifest_of(run_dir, dry_run)}
     refresh = load_json(run_dir / ("refresh_preview.json" if dry_run else "refresh_run.json"), {})
     failed = run_failed(report, list(manifest.values()))
+    incomplete = [s for s in fetch_incomplete(report) if s not in failed]
     problems = load_problems(run_dir, dry_run, load_exit)
+    # To check by hand, not failures: a file someone else added stayed live
+    # next to ours; the size check was overridden with --force.
+    others = ["%s (%s)" % (m["account_slug"], ", ".join(m["other_live_files"]))
+              for m in manifest.values() if m.get("other_live_files")]
+    forced = [m["account_slug"] for m in manifest.values() if m.get("forced")]
     total = sum(float(r.get("total_usd") or 0) for r in report)
     lines = [
         "Live Signals monthly refresh - %s" % run_dir.name,
@@ -125,6 +145,14 @@ def internal_report(run_dir: Path, dry_run: bool = False, load_exit: int | None 
         lines += ["PROBLEMS: " + "; ".join(problems), ""]
     if failed:
         lines += ["FAILED: " + ", ".join(failed), ""]
+    if incomplete:
+        lines += ["INCOMPLETE FETCH (0 new, searches failed or capped; last month's rows were kept): "
+                  + ", ".join(incomplete), ""]
+    if others:
+        lines += ["CHECK BY HAND - another google_news file is live next to this run's: " + "; ".join(others), ""]
+    if forced:
+        lines += ["SIZE CHECK OVERRIDDEN (--force) for: " + ", ".join(forced)
+                  + " - remove --force from LIVE_SIGNALS_LOAD_ARGS once checked", ""]
     lines.append("%-45s %5s %5s %7s %6s  %-14s %-16s %s" % ("account", "rows", "new", "USD", "capped", "load",
                                                             "history from", "empty topic groups / errors"))
     for r in report:
@@ -134,7 +162,7 @@ def internal_report(run_dir: Path, dry_run: bool = False, load_exit: int | None 
             r.get("total_usd", "-"), r.get("capped", "-"), str(m.get("result", "not loaded"))[:14],
             str(r.get("history_from", "-"))[:16],
             (r.get("topic_groups_still_empty") or "") + ("  ERR: " + r["error_samples"][:160] if r.get("error_samples") else "")))
-    return "\n".join(lines), bool(failed or problems)
+    return "\n".join(lines), bool(failed or problems or incomplete)
 
 
 def _safe_url(url: str) -> str:
@@ -198,7 +226,11 @@ def send(subject: str, text: str) -> str:
         return "emailed to %d recipient(s)" % len(to)
     hook = os.environ.get("LIVE_SIGNALS_WEBHOOK_URL", "")
     if hook:
-        r = requests.post(hook, json={"text": "*%s*\n```%s```" % (subject, text[:3500])}, timeout=60)
+        try:
+            r = requests.post(hook, json={"text": "*%s*\n```%s```" % (subject, text[:3500])}, timeout=60)
+        except requests.RequestException as exc:
+            # The exception text carries the URL, which is a secret (fourth review).
+            return "webhook failed: %s" % type(exc).__name__
         return "webhook HTTP %s" % r.status_code
     return "not sent: no SMTP_HOST/LIVE_SIGNALS_REPORT_TO or LIVE_SIGNALS_WEBHOOK_URL configured"
 

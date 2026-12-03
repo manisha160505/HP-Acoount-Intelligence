@@ -69,8 +69,44 @@ deploy/live-signals-monthly.sh                          # a full run now, resume
 LIVE_SIGNALS_NEW_RUN=1 deploy/live-signals-monthly.sh   # a second, fresh run this month
 LIVE_SIGNALS_REFRESH=run_202612 deploy/live-signals-monthly.sh    # only the dashboard refresh again
 LIVE_SIGNALS_ROLLBACK=run_202612 deploy/live-signals-monthly.sh   # undo a run
+LIVE_SIGNALS_ROLLBACK=run_202612 LIVE_SIGNALS_ACCOUNTS="SLUG_A SLUG_B" deploy/live-signals-monthly.sh  # undo it for these accounts only
+LIVE_SIGNALS_ACCEPT_FAILED=1 deploy/live-signals-monthly.sh  # close the month with accounts still failing (checked by hand)
 journalctl -u hp-live-signals -f                        # follow the timer's run
 ```
+
+A month is closed (`.complete`) only when the load and the report are both
+clean: an account whose searches all failed still loads last month's rows, so
+the report flags it (INCOMPLETE FETCH) and the next run retries it.
+
+### One-account live test (before turning on the timer)
+
+The monthly script always fetches, and pays for, every account. For the first
+live test use these commands on the VM, as the deploy user, from the repository
+folder. They run the same backend container the script uses; replace `SLUG`
+with one account's `account_slug` (for example `ANZ_HOLDINGS_NEW_ZEALAND_LIMITED`).
+
+```
+set -a; source ~/.hp-live-signals.env; set +a
+umask 077
+RUNS=~/.hp-live-signals/runs; mkdir -p "$RUNS/_state"
+T="test_$(date -u +%Y%m%d_%H%M)"
+lsb() {  # the monthly script's in_backend, by hand
+  docker compose -f docker-compose.prod.yml run --rm --no-deps -T --user "$(id -u):$(id -g)"     --label hp-live-signals=manual     -v "$PWD/scripts/live_signals:/opt/live_signals:ro" -v "$RUNS:/runs"     -v "$LIVE_SIGNALS_ACCOUNTS_FILE:/config/accounts.csv:ro"     -e HOME=/tmp -e LIVE_SIGNALS_ACCOUNTS_FILE=/config/accounts.csv -e LIVE_SIGNALS_BACKEND_SRC=/app/src     -e LIVE_SIGNALS_STATE_DIR=/runs/_state -e HP_API_BASE -e HP_SERVICE_EMAIL -e HP_SERVICE_PASSWORD     -e LIVE_SIGNALS_REPORT_TO -e SMTP_HOST -e SMTP_PORT -e SMTP_USER -e SMTP_PASSWORD -e SMTP_FROM     -e LIVE_SIGNALS_WEBHOOK_URL backend python "$@"
+}
+
+lsb /opt/live_signals/load_news.py accounts "/runs/$T" --accounts SLUG          # 0. matched on the platform? (reads only, free)
+lsb /opt/live_signals/fetch_news.py --accounts SLUG --out "/runs/$T"           # 1. fetch one account (about USD 1.4)
+lsb /opt/live_signals/load_news.py load "/runs/$T" --accounts SLUG --dry-run   # 2. what would change
+lsb /opt/live_signals/load_news.py load "/runs/$T" --accounts SLUG --wait 240; L=$?  # 3. load + dashboard refresh
+lsb /opt/live_signals/report.py "/runs/$T" --load-exit "$L" --send              # 4. report (also tests SMTP / webhook)
+# check the account's Live Signals and refreshed sections on the site, then:
+lsb /opt/live_signals/load_news.py rollback "/runs/$T" --accounts SLUG --wait 240  # 5. put the old file back
+```
+
+What to check: the step 3 load says `loaded`; the dashboard refresh status is
+`SUCCEEDED` with no sections that cannot run; the report email arrives; the
+refresh usage line gives the dashboard's cost; after step 5 the account shows
+its previous news again.
 
 **Recovery.** A run that stopped part-way is resumed by running the script
 again in the same month: accounts already fetched are kept (nothing is paid for

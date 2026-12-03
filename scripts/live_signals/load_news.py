@@ -465,6 +465,14 @@ def cmd_load(args, api: Api) -> int:
             if done.get("result") == "uploading":
                 # Interrupted after "about to upload": did that upload land?
                 mine = next((f for f in current if f.get("content_sha256") == done.get("uploading_sha256")), None)
+                refetched = False
+                if mine and done.get("uploading_sha256") != planned and [f["id"] for f in current] == [mine["id"]]:
+                    # The upload landed, then the file was fetched again: load
+                    # the new file over it (fourth review).
+                    entry.update(new_file_id=mine["id"], reload=True)
+                    entry.pop("uploading_sha256", None)
+                    done = {**done, "result": "loaded", "new_file_id": mine["id"]}
+                    mine, refetched = None, True
                 if mine:
                     entry["new_file_id"] = mine["id"]
                     others = [f["id"] for f in current if f["id"] != mine["id"]]
@@ -480,7 +488,7 @@ def cmd_load(args, api: Api) -> int:
                     continue
                 expected = [done["new_file_id"]] if done.get("reload") and done.get("new_file_id") \
                     else (done.get("replaced_file_ids") or [])
-                if current and sorted(f["id"] for f in current) != sorted(expected):
+                if not refetched and current and sorted(f["id"] for f in current) != sorted(expected):
                     raise RuntimeError("the interrupted upload did not land and the live files were changed by "
                                        "someone else (live: %s); nothing of this run is live - check by hand"
                                        % ", ".join(f["id"] for f in current))
@@ -496,6 +504,8 @@ def cmd_load(args, api: Api) -> int:
             if not entry.get("reload") and done.get("result") != "uploading":
                 entry["replaced_file_ids"] = [f["id"] for f in current]
             entry["tripped"] = rows == 0 or (live_rows > 0 and rows < MIN_ROW_SHARE * live_rows)
+            # The report says when --force let a small file through.
+            entry["forced"] = bool(entry["tripped"] and args.force)
             plan.append((slug, new_bytes, current, entry))
         except Exception as exc:  # noqa: BLE001 - one account must not stop the rest
             fail(slug, entry, exc)
@@ -642,6 +652,11 @@ def cmd_rollback(args, api: Api) -> int:
     manifest = read_json(run_dir / MANIFEST, [])
     wanted = set(args.accounts or [])
     restored, failed = [], []
+    unknown = sorted(wanted - {e["account_slug"] for e in manifest})
+    if unknown:
+        # A mistyped slug must not look like a rollback that worked.
+        print("Not in this run: %s - nothing rolled back for them" % ", ".join(unknown), flush=True)
+        failed += unknown
     for entry in manifest:
         slug = entry["account_slug"]
         if wanted and slug not in wanted:
@@ -654,7 +669,12 @@ def cmd_rollback(args, api: Api) -> int:
                 print("  %-45s FAILED: %s" % (slug, exc), flush=True)
                 continue
             landed = next((f for f in live if f.get("content_sha256") == entry.get("uploading_sha256")), None)
-            if landed is None and entry.get("backups") and (not live or entry.get("rollback") == "started"):
+            if landed is None and entry.get("new_file_id") and entry["new_file_id"] in {f["id"] for f in live}:
+                # A failed reload: its upload never landed, but this run's
+                # earlier file is live - that is rolled back as usual, also when
+                # a first attempt at it was interrupted (fourth review, must-fix 2).
+                pass
+            elif landed is None and entry.get("backups") and (not live or entry.get("rollback") == "started"):
                 # No file live (lost half-way), or a restore of that case was
                 # interrupted: the backups go back (the rest of them, if some are).
                 entry["new_file_id"] = None
