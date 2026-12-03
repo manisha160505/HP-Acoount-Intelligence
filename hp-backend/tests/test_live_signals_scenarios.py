@@ -1688,7 +1688,7 @@ def test_one_persons_appointment_weeks_apart_is_put_to_the_model():
 
 def test_a_failed_exa_contents_call_is_an_error_not_an_empty_page(monkeypatch):
     class Resp:
-        ok, status_code, content = False, 402, b"{}"
+        ok, status_code, content, text = False, 402, b"{}", "credits exhausted"
 
         def json(self):
             return {"error": "credits exhausted"}
@@ -1765,3 +1765,102 @@ def test_urgency_closures_near_loans_and_scrapped_plans_stay_cuts():
         assert urgency._excluded_growth(b), b
     for b in ("scrap-metal recycler opens plant", "murata opens scrap tyre recycling plant"):
         assert not urgency._excluded_growth(b), b
+
+
+def test_urgency_scrapping_a_plant_is_a_cut_whatever_the_plant():
+    from app.services.dashboard import urgency
+    for b in ("mazda to scrap car plant expansion", "kansai to scrap carbon capture plant expansion",
+              "firm to scrap steel plant investment", "startup closes factory expansion after funding round collapses",
+              "anz closes expansion office after funding round", "murata closes factory after $5m financing",
+              "closes plant following acquisition", "mazda closes factory, acquisition of rival to follow", "after the merger, company closed three sites",
+              "bank closes branches. the acquisition adds capacity", "acquisition closed; firm closes factory"):
+        assert urgency._excluded_growth(b), b
+    for b in ("opens scrap recycling plant", "opens scrap-metal plant", "opens scrap aluminium plant",
+              "set to close a$4.9bn suncorp acquisition", "acquisition of unit expected to close in june",
+              "ntt closes u.s. data center acquisition", "closes acme corp. acquisition",
+              "suncorp acquisition scheduled to close in july", "merger with x closes", "acquisition by kkr to close in june",
+              "purchase of 30% stake in data centre closes", "acquisition to close later this year",
+              "acquisition officially closes", "toyota turns to scrap steel for new plant", "scrap trader expands plant",
+              "merger closed, expansion to follow", "closes series b round for expansion",
+              "closes $200m financing for new factory", "closes funding round for expansion"):
+        assert not urgency._excluded_growth(b), b
+
+
+def test_close_to_is_a_cut_only_as_a_verb_to_come():
+    for h in ("Toyota hires close to 500 employees", "Mazda opens new plant close to Penang airport",
+              "Penang plant close to 90% capacity"):
+        assert not fetch.is_cut(h), h
+    for h in ("Bank will close to 40 branches", "Two Mazda plants close to cut costs", "Office to permanently close to visitors", "Bank to close to 40 branches", "200 jobs to go ahead of merger"):
+        assert fetch.is_cut(h), h
+    assert not fetch.is_cut("400 jobs to go ahead as planned")
+
+
+def test_a_merge_keeps_a_labelled_cut_over_a_neutral_report():
+    def it(direction, url):
+        return {"url": url, "headline": "Mazda will end CX-5 assembly at Hofu", "event_date": "2026-05-01",
+                "evidence": "Mazda will end CX-5 assembly at Hofu next year.", "direction": direction,
+                "topic": "facility_manufacturing_expansion"}
+    for pair in (("neutral", "reduction"), ("reduction", "neutral")):
+        items = [it(pair[0], "https://a.com/1"), it(pair[1], "https://b.com/2")]
+        assert fetch.collapse_certain(items)[0]["direction"] == "reduction"
+    for labels in (("growth", "reduction"), ("reduction", "growth"), ("neutral", "reduction", "growth")):
+        items = [it(d, "https://a.com/%d" % n) for n, d in enumerate(labels)]
+        # a label alone does not undo growth, whatever the order
+        assert fetch._merged_direction(items) == "growth", labels
+    # last month's label does not outlive this run's neutral reading; a row
+    # from before the column (blank) is not taken for neutral
+    old = {**it("reduction", "https://a.com/1"), "found_by": "previous_run"}
+    for pair in ([old, it("neutral", "https://b.com/2")], [it("neutral", "https://b.com/2"), old]):
+        assert fetch._merged_direction(pair) == "neutral"
+    assert fetch._merged_direction([it("", "https://b.com/2"), it("reduction", "https://a.com/1")]) == ""
+    # one link, two events: the first row's own reading stays
+    two = [it("growth", "https://a.com/1"), {**it("reduction", "https://a.com/1"), "headline": "Kansai withdraws from wind"}]
+    assert fetch.final_dedupe(two)[0]["direction"] == "growth"
+
+
+def test_departures_and_arrivals_weeks_apart():
+    for h in ("CFO Jane Tan leaves bank", "Jane Tan stepped down", "Jane Tan exits as CFO", "Jane Tan removed as CFO",
+              "Jane Tan announces retirement", "Jane Tan departs", "Jane Tan will leave bank", "Jane Tan stands down"):
+        assert fetch.is_departure(h), h
+    for h in ("IT Department head Jane Tan appointed", "Jane Tan to lead coal-fired unit",
+              "Jane Tan to succeed retiring CFO John Lee", "Jane Tan named head of retirement solutions",
+              "Jane Tan named CFO following retirement of John Lee", "Jane Tan to fill role left vacant"):
+        assert not fetch.is_departure(h), h
+    items = [_story("https://a.com/1", "Jane Tan appointed CFO", "2026-05-01", "executive_leadership_change"),
+             _story("https://b.com/2", "CFO Jane Tan leaves bank", "2026-06-20", "executive_leadership_change")]
+    assert fetch.candidate_pairs(items, ACC_ANY) == []
+
+
+def test_a_shared_headline_keeps_the_note_of_who_wrote_it():
+    def state(slug, source):
+        return {"acc": {"account_slug": slug, "display_name": slug}, "handoff": [], "dropped": [], "kept": [
+            {"url": "https://n.com/a", "headline": "H " + slug, "headline_source": source, "topic": "x", "evidence": "e",
+             "event_date": "2026-05-01", "publication_date": "2026-05-01", "summary": "s", "date_note": ""}]}
+    states = [state("ANZ", "model"), state("SUNCORP", "article")]
+    fetch.share_in_unit(states)
+    got = {(s["kept"][0]["headline"], s["kept"][0]["headline_source"]) for s in states}
+    assert len(got) == 1 and got <= {("H ANZ", "model"), ("H SUNCORP", "article")}
+
+
+def test_a_merged_link_counts_as_in_the_senders_file(tmp_path):
+    d = tmp_path / "P"
+    d.mkdir()
+    (d / "report.json").write_text("{}")
+    (d / "google_news.csv").write_text("event_url,supporting_urls\nhttps://n.com/a,https://n.com/b | https://n.com/c\n")
+    for k in "abc":
+        assert fetch.finished_has(tmp_path, "P", "https://n.com/" + k)
+    assert not fetch.finished_has(tmp_path, "P", "https://n.com/d")
+    (d / "google_news.csv").write_text("event_url,supporting_urls\nhttps://n.com/a,\n")
+    assert not fetch.finished_has(tmp_path, "P", "")
+
+
+def test_an_exa_error_page_that_is_not_json_reports_its_status(monkeypatch):
+    class Resp:
+        ok, status_code, content, text = False, 502, b"<html>", "<html>Bad gateway"
+
+        def json(self):
+            raise ValueError("not JSON")
+    monkeypatch.setattr(fetch.requests, "post", lambda *_a, **_kw: Resp())
+    exa = fetch.Exa.__new__(fetch.Exa)
+    exa.key, exa.meter = "k", fetch.Meter()
+    assert exa.contents(["https://a.com/x"]) == {} and any("HTTP 502" in e for e in exa.meter.errors)

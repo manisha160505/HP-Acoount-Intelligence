@@ -187,3 +187,9 @@ def test_rollback_accounts_may_be_comma_separated(job):
     run, _runs = job
     _code, calls, _ = run(LIVE_SIGNALS_ROLLBACK="run_202612", LIVE_SIGNALS_ACCOUNTS="A,B")
     assert calls == ["/opt/live_signals/load_news.py rollback /runs/run_202612 --wait 240 --accounts A B"]
+
+
+def test_a_report_that_was_not_sent_fails_the_job_but_closes_the_month(job):
+    run, runs = job
+    code, _calls, _ = run(FAKE_REPORT_EXIT="3")
+    assert code == 2 and (runs / MONTH / ".complete").exists()

@@ -326,3 +326,13 @@ def test_a_resume_of_only_the_child_recovers_its_handed_rows(tmp_path, monkeypat
     (out / "ANZ_NZ" / "report.json").unlink()
     _reports, rows = _run_month(tmp_path, monkeypatch, out, PARENT, CHILD, extra=("--resume", "--accounts", "ANZ_NZ"))
     assert handed <= {r["event_url"] for r in rows("ANZ_NZ")}
+
+
+def test_a_damaged_saved_fetch_does_not_stop_the_resume(tmp_path, monkeypatch):
+    out = tmp_path / "run"
+    _run_month(tmp_path, monkeypatch, out, PARENT, CHILD)
+    for damaged in ("[]", '{"handoff": ["x"]}'):
+        (out / "ANZ_NZ" / "report.json").unlink()
+        (out / "ANZ_GROUP" / fetch.FETCHED).write_text(damaged)
+        reports, _rows = _run_month(tmp_path, monkeypatch, out, PARENT, CHILD, extra=("--resume",))
+        assert reports["ANZ_NZ"]["rows_written"] > 0

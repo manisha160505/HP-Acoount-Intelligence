@@ -508,8 +508,8 @@ _RESTRUCTURE_OBJECT = re.compile(r"\b(jobs?|roles?|staff|employees?|workers?|wor
                                  re.IGNORECASE)
 _JOB_LOSS = re.compile(r"\b(offshoring|offshored)\b|\b(shift\w*|mov\w*|send\w*|sent)\b[^.]{0,20}\boffshore\b(?!\s+wind)|"
                        r"\b(jobs?|roles?|positions?|staff|employees|workers)\b[^.]{0,40}\b(affected|impacted|at risk|"
-                       r"lost|axed|slashed|shed|eliminated|made redundant|(to|will) go(?!\s+(through|on|ahead|back|"
-                       r"for|with|beyond)\b))\b|"
+                       r"lost|axed|slashed|shed|eliminated|made redundant|(to|will) go(?!\s+(through|on|ahead(?!\s+of\b)|"
+                       r"back|for|with|beyond)\b))\b|"
                        r"\b(shed\w*|ax(e|es|ed|ing)|slash\w*)\b[^.]{0,30}\b(jobs?|roles?|staff|positions?)\b",
                        re.IGNORECASE)
 
@@ -552,6 +552,12 @@ _CLOSE_TO_NEAR = re.compile(
     r"|\d[\d,.]*\s*(?:%|per\s*cent\b|percent\b)"
     r"|(?:full|capacity|record|completion|zero|being|reaching|half|double|breaking|finishing|parity)\b"
     r"|the\s+(?:target|end|top|level|limit|record|mark)\b)", re.IGNORECASE)
+# "close to" is a closure only as a verb to come: "to close to 40 branches",
+# not "hires close to 500 employees" or "plant close to Penang airport".
+_TO_CLOSE = re.compile(r"\b(to|will|may|might|could|would|must|shall)\s+(\w+ly\s+)?$", re.IGNORECASE)
+# "two plants close to cut costs", "branches close to the public".
+_SITES_CLOSE = re.compile(r"\b(plants|branches|stores|factories|offices|sites|outlets)\s+$", re.IGNORECASE)
+_CLOSE_PURPOSE = re.compile(r"\s+to\s+(cut|save|make|consolidate|reduce|merge|focus|shift|move|customers|visitors|the public)\b", re.IGNORECASE)
 # "closes in on", "closes the gap", "closes higher": not a closure.
 _CLOSE_IDIOM = re.compile(r"\s*(in on|the gap|ranks|higher|lower|up\b|flat|at a|out\b|ahead|watch)", re.IGNORECASE)
 # Cancelling a fee, a recall or a request is not a cut.
@@ -579,6 +585,10 @@ def is_cut(headline: str) -> bool:
         word = m.group(0).lower()
         phrase = _phrase_after(text, m.end())
         if word.startswith("clos") and (_CLOSE_DEAL.search(phrase) or _CLOSE_IDIOM.match(text[m.end():])):
+            continue
+        if word == "close" and re.match(r"\s+to\b", text[m.end():], re.IGNORECASE) \
+                and not _TO_CLOSE.search(text[:m.start()]) \
+                and not (_SITES_CLOSE.search(text[:m.start()]) and _CLOSE_PURPOSE.match(text[m.end():])):
             continue
         near = _CLOSE_TO_NEAR.match(text[m.end():]) if word == "close" else None
         if near and not (re.search(r"%|per\s*cent|percent", near.group(0), re.IGNORECASE)
@@ -937,14 +947,15 @@ def _exa_contents(self, urls: list[str]) -> dict[str, str]:
             with EXA_SLOTS:
                 r = requests.post("https://api.exa.ai/contents", headers={"x-api-key": self.key}, timeout=120,
                                   json={"urls": chunk, "text": {"maxCharacters": 40000}, "livecrawl": "fallback"})
+            if not r.ok:
+                # The call failed as a whole (fourth review): its rows stay
+                # "page not readable" and the failure shows in the report. The
+                # error page need not be JSON.
+                self.meter.error("exa contents: HTTP %s %s" % (r.status_code, (r.text or "")[:200]))
+                continue
             body = r.json() if r.content else {}
         except (requests.RequestException, ValueError) as exc:
             self.meter.error("exa contents: %s" % exc)
-            continue
-        if not r.ok:
-            # The call failed as a whole (fourth review): its rows stay
-            # "page not readable" and the failure shows in the report.
-            self.meter.error("exa contents: HTTP %s %s" % (r.status_code, str(body)[:200]))
             continue
         self.meter.add(exa_usd=float(((body.get("costDollars") or {}).get("total")) or 0))
         failed = {norm_url(st.get("id") or "") for st in body.get("statuses") or []
@@ -2288,17 +2299,32 @@ def _clusters(n: int, find) -> list[list[int]]:
     return list(out.values())
 
 
+def _merged_direction(items: list[dict]) -> str:
+    """The direction of one event reported by several items (the first is
+    kept). A cut said in the words of an item labelled one stays a cut; the
+    label alone is enough only from this run's reading, against reports read
+    as neutral; against growth it is not believed."""
+    cuts = [it for it in items if it.get("direction") == "reduction"]
+    if any(is_cut(" ".join((it.get("headline") or "", it.get("evidence") or ""))) for it in cuts):
+        return "reduction"
+    if cuts and any(it.get("direction") == "growth" for it in items):
+        return "growth"
+    if any(it.get("found_by") != "previous_run" for it in cuts) \
+            and all(it.get("direction") in ("neutral", "reduction") for it in items):
+        return "reduction"
+    if cuts and items[0].get("direction") == "reduction" and any(it.get("direction") == "neutral" for it in items):
+        return "neutral"      # last month's label, not confirmed by its words or this run
+    return items[0].get("direction") or ""
+
+
 def _collapse(items, clusters, log, why) -> list[dict]:
     out = []
     for ids in clusters:
         ids.sort(key=lambda i: (items[i].get("link_status", "ok") not in ("ok", ""), not items[i].get("evidence"),
                                 is_google_news(items[i]["url"]), items[i]["event_date"]))
         keep = dict(items[ids[0]])
-        if any(items[j].get("direction") == "reduction"
-               and is_cut(" ".join((items[j].get("headline") or "", items[j].get("evidence") or ""))) for j in ids):
-            # A cut reported in one of the merged items - and said in its words,
-            # not just labelled by the model - stays a cut (fourth review).
-            keep["direction"] = "reduction"
+        if len(ids) > 1 and (direction := _merged_direction([items[j] for j in ids])):
+            keep["direction"] = direction
         support = [items[j]["url"] for j in ids[1:]]
         support += [u for j in ids for u in (items[j].get("supporting_urls") or "").split(" | ") if u]
         keep["supporting_urls"] = " | ".join(dict.fromkeys(u for u in support if u and u != keep["url"]))
@@ -2311,8 +2337,18 @@ def _collapse(items, clusters, log, why) -> list[dict]:
 
 
 # A departure: never paired at 60 days with an appointment of the same person.
-_DEPARTURE = re.compile(r"\b(resign\w*|steps? down|stepping down|retir(es|ed|ing|e)\b(?!\s+(debt|bonds?|notes|shares|loans?))|"
-                        r"to leave|leaving|quits?|depart\w*|ousted|fired|sacked|dismiss\w*)\b", re.IGNORECASE)
+_DEPARTURE = re.compile(r"\b(resign\w*|(step|stand)(s|ped|ping|ing)? (down|aside)|(retir(es|ed|ing|e)|(?<!of )retirement)\b(?!\s+(debt|bonds?|notes|shares|loans?|"
+                        r"funds?|savings|plans?|products?|business|solutions))|(to|will) leave|leaves|leaving|left(?! vacant)|exits?|exiting|exited|"
+                        r"quits?|depart(s|ed|ing|ures?)?|ousted|removed|(?<!-)fired|sacked|dismiss\w*)\b", re.IGNORECASE)
+# The predecessor leaves, the person named arrives.
+_SUCCEEDS_LEAVER = re.compile(r"\b(succeed\w*|replac\w*|takes? over from)\s+(the\s+)?(retiring|departing|leaving|outgoing)\b|"
+                               r"\b(following|after|upon)\s+(the\s+)?(retirement|departure|resignation|exit)\s+of\b", re.IGNORECASE)
+
+
+def is_departure(headline: str) -> bool:
+    return _DEPARTURE.search(_SUCCEEDS_LEAVER.sub(" ", headline or "")) is not None
+
+
 # A results period is covered by many reports within days (the release,
 # slides, a call transcript, outlets' write-ups); a deal, partner or plan keeps
 # its name and figure for weeks (Murata and Accenture: 28 Oct and 1 Dec).
@@ -2384,7 +2420,7 @@ def candidate_pairs(items: list[dict], acc: dict | None = None) -> list[tuple[in
             elif group_a == group_b == "leadership" and gap <= MERGE_MAX_DAYS and people[i] & people[j]:
                 pairs.append((i, j, MERGE_MAX_DAYS))
             elif group_a == group_b == "leadership" and (head_people[i] & people[j] or head_people[j] & people[i]) \
-                    and _DEPARTURE.search(a["headline"] or "") is None and _DEPARTURE.search(b["headline"] or "") is None:
+                    and not is_departure(a["headline"]) and not is_departure(b["headline"]):
                 # One person's appointment, reported weeks apart (v7: CIMB's
                 # Mak Joon Nien on 7 and 20 May); the model tells a later move apart.
                 pairs.append((i, j, NAMED_DAYS))
@@ -2764,7 +2800,9 @@ def load_fetched(acc: dict, args, out_root: Path) -> dict | None:
 
 # What one article says does not change with the account it is filed under
 # (review N7): the first account's reading is used for all of them.
-SHARED_FIELDS = ("event_date", "publication_date", "topic", "headline", "evidence", "summary", "date_note")
+# The headline travels with the note of who wrote it, or an AI headline is
+# taken for the article's own on the other accounts.
+SHARED_FIELDS = ("event_date", "publication_date", "topic", "headline", "headline_source", "evidence", "summary", "date_note")
 
 
 def split_other_accounts(acc: dict, kept: list[dict], dropped: list[dict]) -> tuple[list[dict], list[dict]]:
@@ -2818,12 +2856,16 @@ def handoff_order(states: list[dict]) -> list[dict]:
 
 def finished_has(out_root: Path, slug: str, url: str) -> bool:
     """Whether an account already finished in this run (a resumed run) has
-    this link in its file."""
+    this link in its file - as a row, or merged into one (supporting link)."""
+    wanted = norm_url(url)
+    if not wanted:
+        return False
     path = out_root / slug / "google_news.csv"
     if not slug or not (out_root / slug / "report.json").exists() or not path.exists():
         return False
     with path.open(encoding="utf-8-sig") as fh:
-        return any(norm_url(r.get("event_url") or "") == norm_url(url) for r in csv.DictReader(fh))
+        return any(wanted in {norm_url(u) for u in (r.get("event_url") or "", *(r.get("supporting_urls") or "").split(" | "))}
+                   for r in csv.DictReader(fh))
 
 
 def settle_handoff(state: dict, already_has=None) -> None:
@@ -3262,6 +3304,8 @@ def main() -> None:
                 saved = json.loads((out_root / other / FETCHED).read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
+            if not isinstance(saved, dict):
+                continue      # damaged file: must not stop the whole run
             to = {n.casefold(): s for n, s in (by_slug.get(other, {}).get("group_slugs") or {}).items()}
             for it in saved.get("handoff") or []:
                 if to.get((it.get("about_account") or "").casefold()) != mine:
@@ -3287,7 +3331,11 @@ def main() -> None:
         if len(states) > 1:
             share_in_unit(states)
         for state in states:
-            recover_handoffs(state)
+            try:
+                recover_handoffs(state)
+            except (AttributeError, KeyError, TypeError) as exc:
+                # A damaged saved file must not stop the whole run.
+                state["meter"].error("recover handed-over rows: %r" % exc)
         # Review #4: the accounts that receive handed-over news are finished
         # first. If one of them fails, what was handed to it goes back to the
         # sender before the sender's file is written - never lost between two.

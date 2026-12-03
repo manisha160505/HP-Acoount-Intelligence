@@ -21,7 +21,8 @@
 # up by simply running this again in the same month. The fetch keeps the
 # accounts it already finished, and the load skips the accounts it already
 # loaded, so nothing is paid for or uploaded twice. A run is finished once
-# its report was sent (the .complete marker in its folder).
+# load and report are clean (the .complete marker in its folder), also when
+# the report could not be sent: then send it again with report.py --send.
 #
 # History: each account's file builds on the run whose file is live for it on
 # the platform (runs/_state/<slug>.json, written by the load), so a month in
@@ -152,6 +153,8 @@ else
     in_backend /opt/live_signals/load_news.py load "/runs/$NAME" --wait 240 ${LIVE_SIGNALS_LOAD_ARGS:-} || load_status=$?
     report_status=0
     in_backend /opt/live_signals/report.py "/runs/$NAME" --send --load-exit "$load_status" || report_status=$?
+    # 3 = a clean run whose report could not be sent: fails the job, so the
+    # alert goes out, but does not keep a finished month open.
     [[ $report_status -eq 0 ]] || status=2
     # Finished only when everything loaded; otherwise running this again this
     # month retries just what failed (finished accounts are kept, loaded ones skipped).
@@ -162,7 +165,7 @@ else
     # loads last month's rows, so the load alone says nothing (fourth review).
     # ACCEPT_FAILED closes a month whose load ran (some accounts failed),
     # never one whose load broke or was refused (exit 1).
-    if [[ ( $load_status -eq 0 && $report_status -eq 0 ) || \
+    if [[ ( $load_status -eq 0 && ( $report_status -eq 0 || $report_status -eq 3 ) ) || \
           ( -n "${LIVE_SIGNALS_ACCEPT_FAILED:-}" && ( $load_status -eq 0 || $load_status -eq 2 ) ) ]]; then
         touch "$RUNS/$NAME/.complete"
     fi

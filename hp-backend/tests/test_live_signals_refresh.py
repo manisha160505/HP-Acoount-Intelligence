@@ -9,6 +9,8 @@ import json
 import os
 import sys
 
+import pytest
+
 HERE = os.path.dirname(__file__)
 SCRIPTS = os.path.join(HERE, "..", "..", "scripts", "live_signals")
 sys.path.insert(0, os.path.join(HERE, "..", "src"))
@@ -271,3 +273,33 @@ def test_a_resume_reuses_a_fetch_that_kept_rows_despite_an_error(tmp_path, monke
     (tmp_path / "A").mkdir()
     (tmp_path / "A" / fetch.FETCHED).write_text(json.dumps({"kept": [{"url": "u"}], "errors": ["exa: HTTP 500"]}))
     assert fetch.load_fetched(acc, argparse.Namespace(cap_usd=2.0), tmp_path) is not None
+
+
+def test_a_report_that_could_not_be_sent_fails_the_job_but_not_the_run(tmp_path, monkeypatch):
+    import smtplib
+
+    import report as rpt
+
+    class Bad:
+        ok, status_code = False, 404
+    monkeypatch.delenv("SMTP_HOST", raising=False)
+    monkeypatch.setenv("LIVE_SIGNALS_WEBHOOK_URL", "https://hooks.example.com/SECRET-TOKEN")
+    monkeypatch.setattr(rpt.requests, "post", lambda *_a, **_kw: Bad())
+    assert rpt.send("s", "t") == "webhook failed: HTTP 404"
+    monkeypatch.setattr(rpt, "internal_report", lambda *_a: ("text", False))
+    monkeypatch.setattr(rpt, "client_summary", lambda *_a: "")
+    monkeypatch.setattr(sys, "argv", ["report.py", str(tmp_path), "--send", "--load-exit", "0"])
+    with pytest.raises(SystemExit) as e:
+        rpt.main()
+    assert e.value.code == rpt.EXIT_NOT_SENT
+    monkeypatch.setattr(sys, "argv", ["report.py", str(tmp_path), "--send", "--load-exit", "2"])
+    with pytest.raises(SystemExit) as e:
+        rpt.main()
+    assert e.value.code == 2
+
+    def refuse(*_a, **_kw):
+        raise smtplib.SMTPAuthenticationError(535, b"secret")
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
+    monkeypatch.setenv("LIVE_SIGNALS_REPORT_TO", "a@example.com")
+    monkeypatch.setattr(rpt.smtplib, "SMTP", refuse)
+    assert rpt.send("s", "t") == "email failed: SMTPAuthenticationError"

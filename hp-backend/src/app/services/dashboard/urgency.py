@@ -361,28 +361,54 @@ def _lower(value) -> str:
 
 
 # Closing these completes them. Not "loan", "round" or "bond" alone: a bank
-# "closes home loan centre" is a closure (follow-up review).
+# "closes home loan centre" is a closure (follow-up review). "funding" and
+# "financing" need an amount or a series ("closes $500m financing").
 _DEAL_WORDS = re.compile(r"(?<![a-z])(acquisition|merger|takeover|deal|purchase|transaction|funding round|"
-                         r"financing round)(?![a-z])")
-# "scrap" the verb is a cut; scrap metal or recycling is a business.
-_SCRAP = re.compile(r"(?<![a-z0-9])scrap(?![a-z0-9])(?![\s-]+(?:recycl|metal|yard|steel|iron|copper|material|tyre|"
-                    r"tire|car|based|dealer|collection|processing|trade|trading))")
+                         r"financing round|series [a-h]|(?:[$¥€£]\s?\d|\d[\d,.]*\s?(?:m|mn|bn|million|billion)\b)[^\s]*\s+"
+                         r"(?:(?:m|mn|bn|million|billion)\s+)?(?:funding|financing))(?![a-z])")
+# "scrap" the verb is a cut ("to scrap steel plant"); scrap metal or recycling
+# is a business.
+_SCRAP = re.compile(r"(?<![a-z0-9])(?:(?:to|will|may|might|could|would|must|shall)\s+scrap(?![a-z0-9])|"
+                    r"scrap(?![a-z0-9])(?![\s-]+(?:recycl\w*|metals?|yards?|steel\w*|iron|copper|alumini?um|materials?|tyres?|"
+                    r"tires?|cars?|based|dealers?|collection|processing|trad\w+)\b))")
+# "turns to scrap steel": "to" is a preposition there.
+_TO_SCRAP_NOUN = re.compile(r"\b(?:turn(?:s|ed|ing)?|switch\w*|shift\w*|mov(?:es?|ed|ing)|investment|access)\s+$")
 _CLOSE_TERMS = {"to close", "will close", "closes", "closed"}
+# Where the thing being closed ends: "closes factory | after funding round".
+_CLOSE_END = re.compile(r"\s(?:after|amid|as|and|at|because|before|by|despite|during|following|for|from|in|to|when|while|"
+                        r"with|without)\s|[,;:](?=\s|$)|"
+                        r"(?<![.\s]\w)(?<!\bcorp)(?<!\binc)(?<!\bltd)(?<!\bco)\.(?=\s|$)")
+# "acquisition set to close in June", "the merger closed": the deal itself closes.
+_DEAL_BEFORE = re.compile(_DEAL_WORDS.pattern + r"(?:\s+(?:of|with|by|from)(?:\s+[^\s,;:]+){1,7}?)?"
+                          r"(?:\s+(?:is|was|are|has|have|been|now|set|due|expected|likely|scheduled|slated|anticipated|"
+                          r"targeted|on track|officially|formally))*\s+$")
+_CLOSE_NO_OBJECT = re.compile(r"\s*(?:$|[,.;:]|(?:in|by|on|this|next|early|mid|late|before|after|today|soon|within|later|at (?:the )?end|successfully|"
+                              r"january|february|march|april|may|june|july|august|september|october|november|december|"
+                              r"q[1-4])\b)")
+
+
+def _closes_deal(blob: str, m: re.Match) -> bool:
+    """The close word at m completes a deal: it follows as the thing closed,
+    or it is what closes. A deal word elsewhere in the text says nothing."""
+    rest = blob[m.end():m.end() + 70]
+    end = _CLOSE_END.search(rest)
+    if _DEAL_WORDS.search(rest[:end.start()] if end else rest):
+        return True
+    return bool(_DEAL_BEFORE.search(blob[:m.start()]) and _CLOSE_NO_OBJECT.match(rest))
 
 
 def _excluded_growth(blob: str) -> bool:
     """A cut or a non-event, in whole words ("shuttle" is not "shut"). Closing
     a deal completes it: "set to close A$4.9bn Suncorp acquisition" is growth."""
-    if _SCRAP.search(blob):
+    if any(not _TO_SCRAP_NOUN.search(blob[:m.start()]) for m in _SCRAP.finditer(blob)):
         return True
     for term in GROWTH_EVENT_EXCLUSIONS:
         stem = term.endswith("*")
         word = term.rstrip("*")
         pat = r"(?<![a-z0-9])%s%s" % (re.escape(word), "" if stem else r"(?![a-z0-9])")
-        if re.search(pat, blob):
-            if term in _CLOSE_TERMS and _DEAL_WORDS.search(blob):
-                continue
-            return True
+        for m in re.finditer(pat, blob):
+            if term not in _CLOSE_TERMS or not _closes_deal(blob, m):
+                return True
     return False
 
 
