@@ -318,7 +318,7 @@ GROWTH_EVENT_EXCLUSIONS = (
     # jobs cut") - Live Signals review, 4 Dec 2026.
     # Whole words; a trailing * is a stem ("redundanc*").
     "to close", "will close", "closes", "closed", "closure", "closures", "closing down", "shut down",
-    "shuts down", "shuts", "abandon*", "cancel*", "scrap", "scraps", "scrapped", "decommission*",
+    "shuts down", "shuts", "abandon*", "cancel*", "scraps", "scrapped", "scrapping", "decommission*",
     "withdraws from", "withdrew from", "jobs cut", "job cuts", "cut jobs", "cuts jobs", "layoff*", "lay off",
     "laid off", "redundanc*", "divest*", "exits", "pulls out", "pulled out", "halts", "suspends",
     "product launch", "launches product", "quarterly results",
@@ -360,13 +360,21 @@ def _lower(value) -> str:
     return _text(value).lower()
 
 
-_DEAL_WORDS = re.compile(r"(?<![a-z])(acquisition|merger|takeover|deal|purchase|transaction)(?![a-z])")
+# Closing these completes them. Not "loan", "round" or "bond" alone: a bank
+# "closes home loan centre" is a closure (follow-up review).
+_DEAL_WORDS = re.compile(r"(?<![a-z])(acquisition|merger|takeover|deal|purchase|transaction|funding round|"
+                         r"financing round)(?![a-z])")
+# "scrap" the verb is a cut; scrap metal or recycling is a business.
+_SCRAP = re.compile(r"(?<![a-z0-9])scrap(?![a-z0-9])(?![\s-]+(?:recycl|metal|yard|steel|iron|copper|material|tyre|"
+                    r"tire|car|based|dealer|collection|processing|trade|trading))")
 _CLOSE_TERMS = {"to close", "will close", "closes", "closed"}
 
 
 def _excluded_growth(blob: str) -> bool:
     """A cut or a non-event, in whole words ("shuttle" is not "shut"). Closing
     a deal completes it: "set to close A$4.9bn Suncorp acquisition" is growth."""
+    if _SCRAP.search(blob):
+        return True
     for term in GROWTH_EVENT_EXCLUSIONS:
         stem = term.endswith("*")
         word = term.rstrip("*")

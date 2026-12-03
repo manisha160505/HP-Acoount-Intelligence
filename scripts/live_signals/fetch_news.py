@@ -941,6 +941,11 @@ def _exa_contents(self, urls: list[str]) -> dict[str, str]:
         except (requests.RequestException, ValueError) as exc:
             self.meter.error("exa contents: %s" % exc)
             continue
+        if not r.ok:
+            # The call failed as a whole (fourth review): its rows stay
+            # "page not readable" and the failure shows in the report.
+            self.meter.error("exa contents: HTTP %s %s" % (r.status_code, str(body)[:200]))
+            continue
         self.meter.add(exa_usd=float(((body.get("costDollars") or {}).get("total")) or 0))
         failed = {norm_url(st.get("id") or "") for st in body.get("statuses") or []
                   if isinstance(st, dict) and str(st.get("status", "")).lower() not in ("success", "")}
@@ -2247,7 +2252,7 @@ def currencies_of(text: str) -> set[str]:
 REPOST_MAX_DAYS = 45
 
 
-def collapse_certain(items: list[dict], log: list | None = None) -> list[dict]:
+def collapse_certain(items: list[dict], log: list | None = None, acc: dict | None = None) -> list[dict]:
     """The same evidence sentence (one press release on two sites, whatever
     dates the sites give it) is one event without asking anyone. Everything
     else goes through candidate_pairs and the model's confirmation."""
@@ -2269,7 +2274,7 @@ def collapse_certain(items: list[dict], log: list | None = None) -> list[dict]:
         # and nothing may set the two apart (independent review).
         for j in by_text.get(key, []):
             if _days_apart(items[i]["event_date"], items[j]["event_date"]) <= REPOST_MAX_DAYS \
-                    and not distinct(items[i], items[j]) and find(i) != find(j):
+                    and not distinct(items[i], items[j], acc) and find(i) != find(j):
                 parent[find(i)] = find(j)
                 break
         by_text.setdefault(key, []).append(i)
@@ -2305,6 +2310,9 @@ def _collapse(items, clusters, log, why) -> list[dict]:
     return out
 
 
+# A departure: never paired at 60 days with an appointment of the same person.
+_DEPARTURE = re.compile(r"\b(resign\w*|steps? down|stepping down|retir(es|ed|ing|e)\b(?!\s+(debt|bonds?|notes|shares|loans?))|"
+                        r"to leave|leaving|quits?|depart\w*|ousted|fired|sacked|dismiss\w*)\b", re.IGNORECASE)
 # A results period is covered by many reports within days (the release,
 # slides, a call transcript, outlets' write-ups); a deal, partner or plan keeps
 # its name and figure for weeks (Murata and Accenture: 28 Oct and 1 Dec).
@@ -2357,6 +2365,9 @@ def candidate_pairs(items: list[dict], acc: dict | None = None) -> list[tuple[in
     amounts = [big_amounts(" ".join((it.get("headline") or "", it.get("evidence") or "", it.get("summary") or "")))
                for it in items]
     people = [person_names(" ".join((it.get("headline") or "", it.get("evidence") or "")), exclude) for it in items]
+    # People a headline names: the 60-day pairing needs one, so two different
+    # appointments that both quote the CEO are not paired (follow-up review).
+    head_people = [person_names(it.get("headline") or "", exclude) for it in items]
     rare = _rare_words(items, acc)
     pairs = []
     for i in range(len(items)):
@@ -2370,9 +2381,15 @@ def candidate_pairs(items: list[dict], acc: dict | None = None) -> list[tuple[in
             if (results and gap <= RESULTS_DAYS) or (a.get("topic") == b.get("topic") and gap <= SAME_TOPIC_DAYS) \
                     or (gap <= SAME_TOPIC_DAYS and similar(a["headline"], b["headline"]) >= 0.5):
                 pairs.append((i, j, MERGE_MAX_DAYS))
+            elif group_a == group_b == "leadership" and gap <= MERGE_MAX_DAYS and people[i] & people[j]:
+                pairs.append((i, j, MERGE_MAX_DAYS))
+            elif group_a == group_b == "leadership" and (head_people[i] & people[j] or head_people[j] & people[i]) \
+                    and _DEPARTURE.search(a["headline"] or "") is None and _DEPARTURE.search(b["headline"] or "") is None:
+                # One person's appointment, reported weeks apart (v7: CIMB's
+                # Mak Joon Nien on 7 and 20 May); the model tells a later move apart.
+                pairs.append((i, j, NAMED_DAYS))
             elif group_a == group_b and gap <= MERGE_MAX_DAYS and (
-                    (similar(a["headline"], b["headline"]) >= 0.7 and _key_tokens(a["headline"]) == _key_tokens(b["headline"]))
-                    or (people[i] & people[j] and group_a == "leadership")):
+                    similar(a["headline"], b["headline"]) >= 0.7 and _key_tokens(a["headline"]) == _key_tokens(b["headline"])):
                 pairs.append((i, j, MERGE_MAX_DAYS))
             elif not results and ((amounts[i] & amounts[j]) or rare[i][1] & rare[j][1]
                                   or len(rare[i][0] & rare[j][0]) >= 2):
@@ -2432,7 +2449,7 @@ def merge_events(gem: "Gemini", items: list[dict], acc: dict | None = None, log:
     windows. Whatever the model says, two items are never joined when they
     are more than a week apart or name different roles, places, people or
     amounts (distinct)."""
-    items = collapse_certain(items, log)
+    items = collapse_certain(items, log, acc)
     if len(items) < 2:
         return items
     parent = list(range(len(items)))
@@ -3202,6 +3219,7 @@ def main() -> None:
         raise SystemExit("EXA_API_KEY is not set (hp-backend/.env or environment)")
 
     accounts = read_accounts(Path(args.accounts_file))
+    all_accounts = list(accounts)
     if args.accounts:
         wanted = set(args.accounts)
         missing = wanted - {a["account_slug"] for a in accounts}
@@ -3223,6 +3241,38 @@ def main() -> None:
         return {"account_slug": acc["account_slug"], "account_name": acc["display_name"],
                 "country": acc["country"], "errors": 1, "error_samples": "FAILED: %s" % exc}
 
+    by_slug = {a["account_slug"]: a for a in all_accounts}
+    done_slugs: set[str] = set()
+
+    def finished_sender(slug: str) -> bool:
+        # Finished in this run: already known, or (an account outside this
+        # resume's --accounts) a readable finished report in the run folder.
+        return slug in done_slugs or (args.resume and finished_report(out_root / slug / "report.json") is not None)
+
+    def recover_handoffs(state: dict) -> None:
+        """A resumed run fetching only some accounts of a unit: rows a finished
+        account of the unit handed to this one in the first attempt are taken
+        from its saved fetch (fourth review: they were lost - the finished
+        sender does not run again, and this account's first file is replaced)."""
+        mine = state["acc"]["account_slug"]
+        for other in (state["acc"].get("group_slugs") or {}).values():
+            if not finished_sender(other):
+                continue
+            try:
+                saved = json.loads((out_root / other / FETCHED).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            to = {n.casefold(): s for n, s in (by_slug.get(other, {}).get("group_slugs") or {}).items()}
+            for it in saved.get("handoff") or []:
+                if to.get((it.get("about_account") or "").casefold()) != mine:
+                    continue
+                if any(norm_url(k["url"]) == norm_url(it["url"]) for k in state["kept"]):
+                    continue
+                if finished_has(out_root, other, it["url"]):
+                    continue      # never delivered: it went back to the sender, which kept it
+                state["kept"].append({**it, "belongs_to": "account", "about_account": "", "shared_from": other})
+                state["shared_in"] = state.get("shared_in", 0) + 1
+
     def one(unit: list[dict]):
         states, unit_reports = [], []
         for acc in unit:
@@ -3236,6 +3286,8 @@ def main() -> None:
                 unit_reports.append(failed_report(acc, exc))
         if len(states) > 1:
             share_in_unit(states)
+        for state in states:
+            recover_handoffs(state)
         # Review #4: the accounts that receive handed-over news are finished
         # first. If one of them fails, what was handed to it goes back to the
         # sender before the sender's file is written - never lost between two.
@@ -3272,6 +3324,7 @@ def main() -> None:
             if rep_ is not None:
                 done_reports[a["account_slug"]] = rep_
         reports.extend(done_reports.values())
+        done_slugs.update(done_reports)
         units = [[a for a in u if a["account_slug"] not in done_reports] for u in units]
         units = [u for u in units if u]
         counter[0] = len(done_reports)

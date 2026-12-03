@@ -1658,3 +1658,110 @@ def test_a_fetch_that_kept_rows_is_reused_and_finished_one_that_kept_none_is_ret
     assert fetch.finished_report(rep) is not None
     rep.write_text(json.dumps({"kept_new": 0, "errors": 5, "error_samples": "exa: HTTP 500"}))
     assert fetch.finished_report(rep) is None
+
+
+# --- follow-up PR (the fourth review's "can wait" items) ----------------------------
+
+def test_identical_sentences_check_people_with_the_company_name_left_out():
+    # Without the account, "Kansai Electric" and "Kanden Power" were read as two
+    # people and kept one release (the same sentence) as two rows.
+    acc = {"display_name": "KANSAI ELECTRIC POWER COMPANY", "aliases": ["Kansai Electric", "Kanden Power"]}
+    ev = "The company announced the appointment of a new chief financial officer effective June."
+    items = [{"url": "https://a.com/1", "headline": "Kansai Electric names new CFO", "evidence": ev,
+              "event_date": "2026-05-01", "topic": "executive_leadership_change"},
+             {"url": "https://b.com/2", "headline": "Kanden Power appoints new CFO", "evidence": ev,
+              "event_date": "2026-05-02", "topic": "executive_leadership_change"}]
+    assert len(fetch.collapse_certain([dict(i) for i in items], None, None)) == 2   # the old behaviour
+    assert len(fetch.collapse_certain([dict(i) for i in items], None, acc)) == 1
+
+def test_one_persons_appointment_weeks_apart_is_put_to_the_model():
+    items = [_story("https://a.com/1", "CIMB Appoints Mak Joon Nien as Singapore CEO", "2026-05-07",
+                    "executive_leadership_change", evidence="CIMB appointed Mak Joon Nien as CEO of CIMB Singapore."),
+             _story("https://b.com/2", "Azizan is new VentureTECH CEO, Mak to oversee CIMB growth markets", "2026-05-20",
+                    "executive_leadership_change",
+                    evidence="CIMB Group has appointed Mak Joon Nien as CEO of growth markets and CEO of CIMB Singapore.")]
+    pairs = {(i, j): d for i, j, d in fetch.candidate_pairs(items, ACC_ANY)}
+    assert pairs.get((0, 1)) == fetch.NAMED_DAYS
+    gem = TruthGem([("Mak Joon Nien", "Mak to oversee")])
+    assert len(fetch.merge_events(gem, items, ACC_ANY, [])) == 1
+
+
+def test_a_failed_exa_contents_call_is_an_error_not_an_empty_page(monkeypatch):
+    class Resp:
+        ok, status_code, content = False, 402, b"{}"
+
+        def json(self):
+            return {"error": "credits exhausted"}
+    monkeypatch.setattr(fetch.requests, "post", lambda *_a, **_kw: Resp())
+    exa = fetch.Exa.__new__(fetch.Exa)
+    exa.key, exa.meter = "k", fetch.Meter()
+    assert exa.contents(["https://a.com/x"]) == {}
+    assert any("HTTP 402" in e for e in exa.meter.errors)
+    rows = fetch.page_check(exa, [{"url": "https://a.com/x", "headline": "h", "evidence": "e"}], [])
+    assert rows[0]["page_check"] == "page not readable"
+
+
+def test_maps_do_not_use_a_model_written_headline_as_evidence():
+    from app.services.extractors.datasets import without_model_headline
+    row = {"event_headline": "Kansai opens AI lab", "headline_source": "model",
+           "news_announcements": "関西電力はAIラボを開設した。", "event_url": "https://k.jp/1"}
+    assert without_model_headline(row)["event_headline"] == ""
+    assert without_model_headline({**row, "headline_source": "article"})["event_headline"] == "Kansai opens AI lab"
+    from app.services.extractors import recent_news_signals as news_feed
+    sig = news_feed._normalize_signals([without_model_headline(row)], [])
+    assert sig and sig[0]["headline"].startswith("関西電力")
+
+
+def test_urgency_keeps_scrap_recycling_and_closing_a_funding_round():
+    from app.services.dashboard import urgency
+    assert not urgency._excluded_growth("murata opens scrap recycling plant")
+    assert not urgency._excluded_growth("cimb closes funding round for expansion")
+    assert urgency._excluded_growth("mazda scraps plan for new plant")
+    assert urgency._excluded_growth("kansai electric closes nanko power facility")
+
+
+
+def test_an_appointment_and_a_departure_of_one_person_are_not_paired_weeks_apart():
+    items = [_story("https://a.com/1", "Bank appoints Jane Tan as CFO", "2026-03-01", "executive_leadership_change",
+                    evidence="The bank appointed Jane Tan as chief financial officer."),
+             _story("https://b.com/2", "CFO Jane Tan resigns", "2026-04-20", "executive_leadership_change",
+                    evidence="Jane Tan resigned as chief financial officer."),
+             _story("https://c.com/3", "Lender picks retail chief", "2026-03-01", "executive_leadership_change",
+                    evidence="CEO Peter Lim said the bank named a new consumer head."),
+             _story("https://d.com/4", "Wholesale arm gets new boss", "2026-04-15", "executive_leadership_change",
+                    evidence="CEO Peter Lim said the wholesale unit has a new chief.")]
+    pairs = {(i, j): d for i, j, d in fetch.candidate_pairs(items, ACC_ANY)}
+    assert (0, 1) not in pairs                     # appointment and resignation
+    assert (2, 3) not in pairs                     # the CEO is only quoted: no headline names a person
+
+
+def test_one_persons_appointment_reported_days_apart_is_still_paired():
+    base = _story("https://a.com/1", "Bank appoints Jane Tan as CFO", "2026-03-01", "executive_leadership_change",
+                  evidence="The bank appointed Jane Tan as chief financial officer.")
+    for h in ("Jane Tan leaves Citi for bank CFO post", "Jane Tan returns from maternity leave to take CFO role",
+              "Jane Tan to succeed retiring CFO John Lee"):
+        other = _story("https://b.com/2", h, "2026-03-06", "executive_leadership_change",
+                       evidence="Jane Tan will join the bank as CFO.")
+        assert [p[:2] for p in fetch.candidate_pairs([base, other], ACC_ANY)] == [(0, 1)], h
+
+
+def test_the_maps_read_news_through_without_model_headline():
+    import inspect
+
+    from app.services.extractors import (
+        solution_narrative_opportunity_map as opp,
+        stakeholder_map as stk,
+    )
+    assert "without_model_headline(r) for r in gnews_records" in inspect.getsource(opp)
+    assert "_normalize_signals(gnews_text" in inspect.getsource(opp)
+    assert "without_model_headline(r) for r in" in inspect.getsource(stk)
+
+
+def test_urgency_closures_near_loans_and_scrapped_plans_stay_cuts():
+    from app.services.dashboard import urgency
+    for b in ("anz closes home loan processing centre in melbourne", "murata closes factory after ipo of unit",
+              "kansai electric to scrap plan for new coal plant", "company closes plant after financing falls through",
+              "startup closes after failing to secure funding", "bank closes regional offices amid funding squeeze"):
+        assert urgency._excluded_growth(b), b
+    for b in ("scrap-metal recycler opens plant", "murata opens scrap tyre recycling plant"):
+        assert not urgency._excluded_growth(b), b
