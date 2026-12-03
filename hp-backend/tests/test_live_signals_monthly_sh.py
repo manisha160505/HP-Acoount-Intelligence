@@ -61,7 +61,8 @@ def job(tmp_path):
         log.write_text("")
         env = {**os.environ, "HOME": posix(home), "FAKE_LOG": posix(log), "FAKE_RUNS": posix(runs),
                "PATH": posix(bin_dir) + os.pathsep + os.environ.get("PATH", ""), **extra}
-        for key in ("LIVE_SIGNALS_DRY_RUN", "LIVE_SIGNALS_NEW_RUN", "LIVE_SIGNALS_ROLLBACK", "LIVE_SIGNALS_REFRESH"):
+        for key in ("LIVE_SIGNALS_DRY_RUN", "LIVE_SIGNALS_NEW_RUN", "LIVE_SIGNALS_ROLLBACK", "LIVE_SIGNALS_REFRESH",
+                    "LIVE_SIGNALS_ACCEPT_FAILED", "LIVE_SIGNALS_LOAD_ARGS"):
             if key not in extra:
                 env.pop(key, None)
         p = subprocess.run([BASH, posix(SCRIPT)], env=env, capture_output=True, text=True, timeout=60, check=False)
@@ -125,3 +126,11 @@ def test_a_broken_fetch_loads_nothing_and_rollback_waits(job):
     assert "fetch broke" in calls[-1]
     code, calls, _ = run(LIVE_SIGNALS_ROLLBACK="run_202612")
     assert calls == ["/opt/live_signals/load_news.py rollback /runs/run_202612 --wait 240"]
+
+
+def test_a_month_can_be_closed_with_a_known_failing_account_and_force_passed(job):
+    run, runs = job
+    code, calls, _ = run(FAKE_LOAD_EXIT="2")
+    assert code == 2 and not (runs / MONTH / ".complete").exists()
+    code, calls, _ = run(FAKE_LOAD_EXIT="2", LIVE_SIGNALS_ACCEPT_FAILED="1", LIVE_SIGNALS_LOAD_ARGS="--force")
+    assert "--force" in calls[1] and (runs / MONTH / ".complete").exists()

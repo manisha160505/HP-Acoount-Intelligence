@@ -50,6 +50,9 @@ UMask=0077
 ExecStart=$REPO/deploy/live-signals-monthly.sh
 # 220 accounts, five at a time, then the dashboard refresh.
 TimeoutStartSec=12h
+# On a timeout systemd stops the script, but a container it started would keep
+# running with the lock released; remove every container of this job.
+ExecStopPost=/bin/sh -c 'docker ps -q --filter label=hp-live-signals=1 | xargs -r docker rm -f'
 EOF
 
 sudo tee /etc/systemd/system/hp-live-signals-alert.service >/dev/null <<EOF

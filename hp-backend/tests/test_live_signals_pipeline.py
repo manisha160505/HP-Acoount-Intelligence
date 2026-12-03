@@ -72,7 +72,8 @@ class FakeGemini:
         kind = next((k for k, s in (("names", "You give the names"), ("triage", fetch.TRIAGE_SYSTEM[:40]),
                                     ("validate", fetch.VALIDATE_SYSTEM[:40]), ("evidence", fetch.EVIDENCE_SYSTEM[:40]),
                                     ("check", fetch.CHECK_SYSTEM[:40]), ("merge", fetch.MERGE_SYSTEM[:40]),
-                                    ("screen", fetch.OLD_SCREEN_SYSTEM[:40]))
+                                    ("screen", fetch.OLD_SCREEN_SYSTEM[:40]),
+                                    ("pairs", fetch.CONFIRM_PAIRS_SYSTEM[:40]))
                      if system.startswith(s)), "?")
         FakeGemini.calls[kind] = FakeGemini.calls.get(kind, 0) + 1
         if kind == "names":
@@ -82,6 +83,10 @@ class FakeGemini:
             return {"items": [{"n": it["n"], "url": it["url"], "re_report_of_year": ""} for it in items]}
         if kind == "triage":
             return {"keep": [it["n"] for it in items], "reject": {}}
+        if kind == "pairs":
+            # Every join is a confirmed pair: same event only for the AI-hub reports.
+            return {"pairs": [{"id": p["id"], "same_event": "AI engineering hub" in p["a"]["headline"]
+                               and "AI engineering hub" in p["b"]["headline"]} for p in items]}
         if kind == "merge":
             # Same event: the two AI-hub reports, by their wording.
             hub = [it["id"] for it in items if "AI engineering hub" in it["headline"]]
@@ -180,3 +185,98 @@ def test_the_whole_pipeline_for_a_parent_and_its_subsidiary(tmp_path, monkeypatc
     for r in group + nz:
         assert fetch.is_verbatim(r["news_announcements"], PAGES[fetch.norm_url(r["event_url"])])
         assert r["page_check"] == "evidence on page"
+
+
+# --- third review: a second month, and a run that reaches the cost cap -------------
+
+def _accounts_file(tmp_path):
+    accounts = tmp_path / "accounts.csv"
+    with accounts.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=["account_slug", "account_name", "domain", "country",
+                                           "parent_child_group", "parent_child_role"])
+        w.writeheader()
+        w.writerow({"account_slug": "ANZ_GROUP", "account_name": "AUSTRALIA AND NEW ZEALAND BANKING GROUP LTD",
+                    "domain": "anz.com.au", "country": "AU", "parent_child_group": "ANZ Group",
+                    "parent_child_role": "Parent"})
+        w.writerow({"account_slug": "ANZ_NZ", "account_name": "ANZ HOLDINGS (NEW ZEALAND) LIMITED",
+                    "domain": "anz.co.nz", "country": "NZ", "parent_child_group": "ANZ Group",
+                    "parent_child_role": "Child"})
+    return accounts
+
+
+def _run_month(tmp_path, monkeypatch, out, parent, child, extra=(), cost_per_search=0.0):
+    pages = {fetch.norm_url(a["url"]): a["text"] for a in parent + child}
+
+    def search(self, name, query, **_kw):
+        if name.startswith(("resolve", "site_")):
+            return []
+        if self.meter.over_cap():
+            self.meter.add(skipped_cap=1)
+            return []
+        self.meter.add(exa_calls=1, exa_usd=cost_per_search)
+        return [dict(a) for a in (parent if "AUSTRALIA" in query else child)]
+    monkeypatch.setattr(fetch.Exa, "search", search)
+    monkeypatch.setattr(fetch.Exa, "contents", lambda _self, urls: {fetch.norm_url(u): pages.get(fetch.norm_url(u), "")
+                                                                   for u in urls})
+    monkeypatch.setattr(fetch, "google_news_rss", lambda *_a, **_kw: [])
+    monkeypatch.setattr(fetch, "check_link", lambda _url: "ok")
+    monkeypatch.setattr(fetch, "Gemini", FakeGemini)
+    from app.config.settings import settings
+    monkeypatch.setattr(settings, "EXA_API_KEY", "test")
+    monkeypatch.setattr(sys, "argv", ["fetch_news.py", "--all", "--accounts-file", str(_accounts_file(tmp_path)),
+                                      "--out", str(out), "--skip-fallback", "--workers", "2", *extra])
+    errors = []
+
+    def go():
+        try:
+            fetch.main()
+        except BaseException as exc:
+            errors.append(exc)
+    t = threading.Thread(target=go, daemon=True)
+    t.start()
+    t.join(timeout=120)
+    assert not t.is_alive(), "the pipeline did not finish"
+    assert not errors or (isinstance(errors[0], SystemExit) and errors[0].code in (0, None)), errors
+    reports = {r["account_slug"]: r for r in json.loads((out / "run_report.json").read_text(encoding="utf-8"))}
+
+    def rows(slug):
+        with (out / slug / "google_news.csv").open(encoding="utf-8-sig") as fh:
+            return list(csv.DictReader(fh))
+    return reports, rows
+
+
+CLOSURE = article("https://news.example.com/anz-close-branch", "ANZ to close Bendigo branch next year",
+                  "ANZ will close its Bendigo branch next year as more customers bank online, the bank said today", 50)
+
+
+def test_a_second_month_builds_on_the_first(tmp_path, monkeypatch):
+    month1 = tmp_path / "run_1"
+    _, rows1 = _run_month(tmp_path, monkeypatch, month1, [*PARENT, CLOSURE], CHILD)
+    closed = [r for r in rows1("ANZ_GROUP") if "close Bendigo" in r["event_headline"]]
+    assert closed and closed[0]["event_type"] == "restructuring"
+    # Month 2: the searches find one new story and some old ones again.
+    new = article("https://news.example.com/anz-new-ceo", "ANZ appoints new chief executive officer",
+                  "ANZ today appointed John Smith as its new chief executive officer, effective next month", 5)
+    month2 = tmp_path / "run_2"
+    reports2, rows2 = _run_month(tmp_path, monkeypatch, month2, [new, PARENT[1]], CHILD,
+                                 extra=("--previous-run", str(month1)))
+    group2 = rows2("ANZ_GROUP")
+    urls2 = [r["event_url"] for r in group2]
+    assert len(urls2) == len({fetch.norm_url(u) for u in urls2})          # nothing twice
+    closed2 = [r for r in group2 if "close Bendigo" in r["event_headline"]]
+    assert closed2 and closed2[0]["event_type"] == "restructuring"           # still a cut
+    assert any("chief executive" in r["event_headline"] for r in group2)     # this month's news
+    assert reports2["ANZ_GROUP"]["carried_from_previous"] > 0
+    assert sum(1 for r in group2 if "partnership number" in r["event_headline"]) == 45
+
+
+def test_a_run_that_reaches_the_cost_cap_finishes_and_keeps_what_it_checked(tmp_path, monkeypatch):
+    out = tmp_path / "run_cap"
+    reports, rows = _run_month(tmp_path, monkeypatch, out, PARENT, CHILD, extra=("--cap-usd", "1.0"),
+                               cost_per_search=0.25)
+    group = reports["ANZ_GROUP"]
+    assert group["searching_stopped_early"] == "yes" and group["searches_skipped_at_cap"] > 0
+    kept = rows("ANZ_GROUP")
+    assert kept and all(r["page_check"] == "evidence on page" for r in kept)
+    # Nothing new is not "finished"; found and checked rows are.
+    assert fetch.finished_report(out / "ANZ_GROUP" / "report.json") is not None

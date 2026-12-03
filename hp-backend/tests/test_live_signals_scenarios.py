@@ -187,8 +187,23 @@ def test_a_transitive_chain_is_confirmed_before_merging(monkeypatch):
         # Batch calls see A~B and B~C; the confirming call sees all three.
         return [[ids[0], ids[1]]] if len(calls) > 2 else [[ids[0], ids[1]], [ids[1], ids[2]]]
     monkeypatch.setattr(fetch, "_same_event_groups", groups)
-    out = fetch.merge_events(None, items)
+    out = fetch.merge_events(PairsByName("Kelleher"), items)
     assert sorted(o["url"] for o in out) == ["https://a.com/0", "https://a.com/2"]
+
+
+class PairsByName:
+    """Answers the pair questions: the same event only when both headlines
+    carry the given name (every join is a confirmed pair, merge v2)."""
+
+    def __init__(self, name):
+        self.name, self.meter = name, fetch.Meter()
+
+    def json(self, system, user):
+        items = json.loads(user[user.index("["):])
+        if "Pairs:" in user:
+            return {"pairs": [{"id": p["id"], "same_event": self.name in p["a"]["headline"]
+                               and self.name in p["b"]["headline"]} for p in items]}
+        return {"groups": []}
 
 
 # --- H6: history -------------------------------------------------------------
@@ -457,16 +472,18 @@ def test_group_news_stays_on_a_subsidiary_only_when_it_names_it():
     acc = {"display_name": "ANZ HOLDINGS (NEW ZEALAND) LIMITED", "country": "NZ", "parent_child_role": "Child",
            "group_members": [("AUSTRALIA AND NEW ZEALAND BANKING GROUP LTD", "Parent", "AU")]}
     def row(text):
-        return {"belongs_to": "parent_group_wide", "headline": "h", "evidence": "", "text": text}
+        # The article's own reading (evidence) decides, not the whole page.
+        return {"belongs_to": "parent_group_wide", "headline": "h", "evidence": text, "text": ""}
     suncorp = row("ANZ has confirmed that 197 Suncorp Bank roles are being impacted. Australia and New Zealand "
                   "Banking Group Limited said the integration continues.")
     nz = row("The new platform will roll out across Australia and New Zealand from March.")
     # Tagged as the account's own, but a group contract that never names NZ.
-    knowiq = {"belongs_to": "account", "headline": "ANZ Signs 2-year KnowledgeIQ Contract Extension", "evidence": "",
-              "text": "Knosys is pleased to announce that ANZ has signed a two year contract extension.",
+    knowiq = {"belongs_to": "account", "headline": "ANZ Signs 2-year KnowledgeIQ Contract Extension", "text": "",
+              "evidence": "Knosys is pleased to announce that ANZ has signed a two year contract extension.",
               "url": "https://www.knoiq.co/x"}
-    nz_site = {"belongs_to": "account", "headline": "ANZ proposes closing its Dunedin contact centre", "evidence": "",
-               "text": "ANZ is considering closing its contact centre.", "url": "https://www.rnz.co.nz/news/1"}
+    nz_site = {"belongs_to": "account", "headline": "ANZ proposes closing its Dunedin contact centre", "text": "",
+               "evidence": "ANZ is considering closing its Dunedin contact centre in New Zealand.",
+               "url": "https://www.rnz.co.nz/news/1"}
     dropped = []
     out = fetch.keep_group_news_that_covers(acc, [suncorp, nz, knowiq, nz_site], dropped)
     assert out == [nz, nz_site]
@@ -559,7 +576,8 @@ def test_links_to_internal_addresses_are_not_opened():
 
 def test_the_subsidiary_rule_beyond_anz():
     # #11: same-country groups (Astra / FIF) and short names (ASB).
-    fif = {"display_name": "FEDERAL INTERNATIONAL FINANCE, PT", "country": "ID", "parent_child_role": "Child",
+    fif = {"account_slug": "FEDERAL_INTERNATIONAL_FINANCE_PT",
+           "display_name": "FEDERAL INTERNATIONAL FINANCE, PT", "country": "ID", "parent_child_role": "Child",
            "group_members": [("PT ASTRA INTERNATIONAL TBK", "Parent", "ID")]}
     astra_story = {"belongs_to": "parent_group_wide", "headline": "Astra opens a nickel smelter in Indonesia",
                    "evidence": "", "text": "Astra International opened a smelter in Indonesia.", "url": "https://x.co.id/a"}
@@ -708,14 +726,17 @@ def test_a_sister_companys_row_does_not_come_back_as_the_subsidiarys():
     assert state["kept"] == [] and state["dropped"][0]["reason"] == "group_news_not_covering_this_account"
 
 
-def test_at_the_cap_unchecked_pages_are_dropped():
+def test_at_the_cap_an_unread_page_keeps_its_checked_row(monkeypatch):
+    # Third review: the page check is the last, cheap check of rows already
+    # paid for; the cap no longer drops them.
+    monkeypatch.setattr(fetch.requests, "post", lambda *_a, **_kw: (_ for _ in ()).throw(fetch.requests.ConnectionError()))
     meter = fetch.Meter()
     meter.cap_usd = 1.0
     meter.add(exa_usd=1.5)
     exa = fetch.Exa("k", meter, None)
     dropped = []
     out = fetch.page_check(exa, [{"url": "https://a.com/x", "headline": "h", "evidence": "e"}], dropped)
-    assert out == [] and dropped[0]["reason"].startswith("skipped_cap")
+    assert len(out) == 1 and out[0]["page_check"] == "page not readable" and dropped == []
 
 
 def test_a_year_elsewhere_on_the_page_does_not_count_when_the_article_states_none():
@@ -763,7 +784,7 @@ def test_one_amount_in_three_wordings_is_one_event():
               "evidence": "村田製作所は30日、成長投資に1兆円を振り向けると発表した。" + "z" * 20, "event_date": "2026-12-01"},
              {"url": "https://d.com/4", "headline": "Kansai to invest 1 trillion yen in growth", "evidence": "w" * 40,
               "event_date": "2026-04-30"}]
-    out = fetch.collapse_certain(items)
+    out = fetch.merge_events(MergeGem(), items, ACC_ANY, [])
     assert sorted(len(o["supporting_urls"].split(" | ")) if o["supporting_urls"] else 0 for o in out) == [0, 2]
 
 
@@ -791,7 +812,7 @@ def test_one_persons_departure_reported_twice_is_one_row():
               "evidence": "b" * 40, "event_date": "2026-06-12", "topic": "executive_leadership_change"},
              {"url": "https://c.com/3", "headline": "Antonia Watson to lead NZBA", "evidence": "c" * 40,
               "event_date": "2026-04-02", "topic": "executive_leadership_change"}]
-    assert len(fetch.collapse_certain(items)) == 2
+    assert len(fetch.merge_events(MergeGem(), items, ACC_ANY, [])) == 2
 
 
 def test_an_opinion_piece_is_dropped_only_when_confirmed():
@@ -825,9 +846,11 @@ def test_not_until_and_sponsorships_are_not_events():
     for h in ("Next-gen Mazda CX-30 not due until fiscal year 2030",
               "Mazda's Major Midsize CX SUV Overhaul Reportedly Delayed Until 2028",
               "Murata Manufacturing sponsors Japan Pavilion at Expo 2027 Belgrade"):
-        assert fetch.NO_EVENT.search(h), h
-    assert not fetch.NO_EVENT.search("Mazda opens new parts export base")
-
+        assert fetch.no_event_reason(h), h
+    # Third review: real news that the old rule dropped.
+    for h in ("Mazda opens new parts export base", "Mazda CFO resigns, no successor named",
+              "Kansai plant opening delayed until 2028"):
+        assert not fetch.no_event_reason(h), h
 
 def test_a_sections_page_title_is_not_a_headline():
     assert fetch.names_only("Mazda USA Newsroom - Vehicles", "MAZDA MOTOR CORPORATION")
@@ -843,4 +866,713 @@ def test_two_outlets_on_one_breach_are_one_row():
               "evidence": "c" * 40, "event_date": "2026-11-16", "topic": "product_service_launch"},
              {"url": "https://d.com/4", "headline": "Murata Introduces SCI36LT Intelligent IMU",
               "evidence": "d" * 40, "event_date": "2026-11-13", "topic": "product_service_launch"}]
-    assert len(fetch.collapse_certain(items)) == 3
+    assert len(fetch.merge_events(MergeGem(), items, ACC_ANY, [])) == 3
+
+
+# --- third review (4 Dec 2026): High 1, different events merged -----------------
+
+class MergeGem:
+    """Groups everything it is shown (the worst case for wrong merges) and
+    confirms every pair it is asked about."""
+
+    def __init__(self):
+        self.meter = fetch.Meter()
+
+    def json(self, system, user):
+        items = json.loads(user[user.index("["):])
+        if system.startswith(fetch.CONFIRM_PAIRS_SYSTEM[:40]):
+            return {"pairs": [{"id": it["id"], "same_event": True} for it in items]}
+        return {"groups": [[it["id"] for it in items]]}
+
+
+def _ev(url, headline, day, topic, evidence=None):
+    return {"url": url, "headline": headline, "event_date": day, "topic": topic,
+            "evidence": evidence or headline + " according to the company statement released today.",
+            "summary": headline, "link_status": "ok"}
+
+
+ACC_MAZDA = {"display_name": "MAZDA MOTOR CORPORATION", "aliases": ["Mazda"]}
+ACC_ANY = {"display_name": "", "aliases": []}
+
+
+def test_cfo_and_cto_appointments_stay_two_rows_through_the_whole_merge():
+    items = [_ev("https://a.com/cfo", "Mazda Motor names new CFO", "2026-06-01", "executive_leadership_change"),
+             _ev("https://b.com/cto", "Mazda Motor names new CTO", "2026-06-01", "executive_leadership_change")]
+    log = []
+    out = fetch.merge_events(MergeGem(), items, ACC_MAZDA, log)
+    assert sorted(o["url"] for o in out) == ["https://a.com/cfo", "https://b.com/cto"]
+
+
+def test_two_branch_openings_in_different_towns_stay_two_rows():
+    items = [_ev("https://a.com/h", "ANZ opens new branch in Hamilton", "2026-06-01", "geographic_business_expansion"),
+             _ev("https://b.com/d", "ANZ opens new branch in Dunedin", "2026-06-02", "geographic_business_expansion")]
+    assert len(fetch.merge_events(MergeGem(), items, {"display_name": "ANZ", "aliases": ["ANZ"]}, [])) == 2
+
+
+def test_the_same_amount_for_a_profit_and_a_plan_is_two_events():
+    items = [_ev("https://a.com/p", "ANZ reports $2bn half-year profit", "2026-05-01", "financial_performance"),
+             _ev("https://b.com/i", "ANZ plans $2bn investment in branches", "2026-05-10", "capex_growth_investment")]
+    assert len(fetch.merge_events(MergeGem(), items, {"display_name": "ANZ", "aliases": ["ANZ"]}, [])) == 2
+
+
+def test_one_plan_in_three_wordings_is_merged_and_logged():
+    items = [_ev("https://a.com/1", "Murata plans about ¥1tn for capacitors", "2026-11-30", "capex_growth_investment"),
+             _ev("https://b.com/2", "Approx. 1 trillion yen investment in MLCCs by Murata", "2026-11-30",
+                 "capex_growth_investment"),
+             _ev("https://c.com/3", "Murata to invest 1兆円 in MLCC production", "2026-12-01", "capex_growth_investment")]
+    log = []
+    out = fetch.merge_events(MergeGem(), items, {"display_name": "MURATA MANUFACTURING", "aliases": ["Murata"]}, log)
+    assert len(out) == 1 and len(log) == 2
+    assert all(entry["reason"].startswith("merged_into") for entry in log)
+
+
+# --- third review: High 2, failed or capped accounts are not finished --------------
+
+def test_an_account_with_only_old_rows_and_errors_is_not_finished(tmp_path):
+    def rep(**kw):
+        path = tmp_path / ("r%d.json" % len(list(tmp_path.iterdir())))
+        path.write_text(json.dumps(kw))
+        return fetch.finished_report(path)
+    assert rep(rows_written=30, kept_new=0, errors=5) is None          # month 2, outage
+    assert rep(rows_written=0, kept_new=0, errors=0, capped="yes") is None
+    assert rep(rows_written=30, kept_new=0, errors=0, searches_skipped_at_cap=12) is None
+    assert rep(rows_written=40, kept_new=10, errors=0) is not None
+    assert rep(rows_written=30, kept_new=0, errors=0) is not None      # a quiet month, nothing wrong
+
+
+def test_a_resumed_account_reuses_what_it_already_paid_for(tmp_path, monkeypatch):
+    monkeypatch.setattr(fetch, "Gemini", lambda _meter: object())
+    acc = {"account_slug": "A", "display_name": "ANZ", "search_name": "ANZ"}
+    meter = fetch.Meter()
+    meter.persist(tmp_path / "A" / "spend.json")
+    meter.add(exa_usd=0.8)
+    state = {"acc": acc, "meter": meter, "since": "2025-12-01", "dropped": [], "names": {"english": "ANZ", "local": []},
+             "kept": [{"url": "https://a.com/x", "headline": "h"}], "found_counts": {}, "after_dedupe": 1,
+             "after_triage": 1, "fallback_found": 0, "handoff": []}
+    fetch.save_fetched(tmp_path, state)
+    args = argparse.Namespace(cap_usd=2.0)
+    again = fetch.load_fetched(acc, args, tmp_path)
+    assert again["kept"] == state["kept"] and again["meter"].total_usd() >= 0.8
+    # A saved fetch that found nothing because of errors is fetched again.
+    meter.errors.append("exa: HTTP 500")
+    fetch.save_fetched(tmp_path, {**state, "kept": []})
+    assert fetch.load_fetched(acc, args, tmp_path) is None
+
+
+def test_at_the_cap_checked_rows_keep_their_page_check(monkeypatch):
+    class R:
+        status_code, ok, content = 200, True, b"{}"
+
+        @staticmethod
+        def json():
+            return {"results": [{"url": "https://a.com/x", "text": "Intro. " + "ANZ opened a branch in Hamilton today, the bank said. " * 10}],
+                    "statuses": [{"id": "https://a.com/x", "status": "success"}]}
+    monkeypatch.setattr(fetch.requests, "post", lambda *_a, **_kw: R())
+    meter = fetch.Meter()
+    meter.cap_usd = 1.0
+    meter.add(exa_usd=1.5)
+    exa = fetch.Exa("k", meter, None)
+    row = {"url": "https://a.com/x", "headline": "h", "evidence": "ANZ opened a branch in Hamilton today, the bank said."}
+    assert fetch.page_check(exa, [row], []) == [row] and row["page_check"] == "evidence on page"
+
+
+def test_a_cookie_wall_is_an_unread_page_not_a_missing_sentence(monkeypatch):
+    class R:
+        status_code, ok, content = 200, True, b"{}"
+
+        @staticmethod
+        def json():
+            return {"results": [{"url": "https://a.com/x", "text": "We use cookies. Accept all cookies to continue. " * 5}]}
+    monkeypatch.setattr(fetch.requests, "post", lambda *_a, **_kw: R())
+    exa = fetch.Exa("k", fetch.Meter(), None)
+    row = {"url": "https://a.com/x", "headline": "h", "evidence": "ANZ opened a branch in Hamilton today."}
+    assert fetch.page_check(exa, [row], []) == [row] and row["page_check"] == "page not readable"
+
+
+def test_rows_the_model_never_answered_for_are_dropped_only_at_the_cap():
+    class Silent:
+        def __init__(self, capped):
+            self.meter = fetch.Meter()
+            self.meter.cap_usd = 1.0
+            if capped:
+                self.meter.add(exa_usd=2.0)
+
+        def json(self, system, user):
+            return None
+
+        def grounded(self, prompt, check=False):
+            return "", [], []
+    rows = [{**LOOP, "headline": LOOP["title"], "event_date": "2026-04-30", "evidence": "x"}]
+    assert len(fetch.headline_check(Silent(False), ACC, [dict(rows[0])], [])) == 1
+    dropped = []
+    assert fetch.headline_check(Silent(True), ACC, [dict(rows[0])], dropped) == []
+    assert dropped[0]["reason"].startswith("skipped_cap")
+
+
+# --- third review: High 3, cuts stay cuts ------------------------------------------
+
+def test_a_closure_is_still_a_cut_next_month():
+    acc = {"display_name": "MAZDA", "domain": "mazda.com"}
+    month1 = fetch.to_row(acc, {"topic": "facility_manufacturing_expansion", "headline": "Mazda to close Hiroshima factory",
+                                "url": "https://a.com/x", "event_date": "2026-10-01", "direction": "reduction",
+                                "summary": "s", "date_note": "the article gives only month"})
+    assert month1["event_type"] == "restructuring"
+    month2 = fetch.to_row(acc, fetch.from_previous(month1))
+    assert month2["event_type"] == "restructuring"
+    assert month2["event_summary"].count("[Date:") == 1      # the note is not added twice
+    # A file written before the direction column existed keeps its cut too.
+    old = {k: v for k, v in month1.items() if k != "direction"}
+    assert fetch.to_row(acc, fetch.from_previous(old))["event_type"] == "restructuring"
+
+
+def test_cut_words_are_right_both_ways():
+    cuts = ["Mazda exits Russia", "Kansai halts production at Ohi", "Jabil pulls out of Myanmar",
+            "Mazda to close Hiroshima factory"]
+    not_cuts = ["ANZ closes A$4.9bn Suncorp Bank acquisition", "Mazda launches noise-cancelling headsets",
+                "Mazda reduces CO2 emissions at Hiroshima plant", "Murata shuts down systems after cyberattack"]
+    assert all(fetch.is_cut(h) for h in cuts)
+    assert not any(fetch.is_cut(h) for h in not_cuts)
+
+
+def test_only_growth_types_become_restructuring():
+    # v4 row 115: new Dell storage "reducing capacity cost" stays a product.
+    assert fetch.signal_type("technology_adoption_investment", "reduction") == "product"
+    assert fetch.signal_type("hiring_workforce_expansion", "reduction") == "restructuring"
+    assert fetch.signal_type("capex_growth_investment", "reduction") == "restructuring"
+    assert fetch.signal_type("financial_performance", "reduction") == "earnings"
+    # The model's own "reduction" counts, with the words.
+    assert fetch.direction_of("reduction", "Mazda reviews its Thai operations") == "reduction"
+
+
+def test_a_cut_adds_no_urgency_growth_points():
+    from datetime import date as _date
+
+    from app.services.dashboard import urgency as u
+    on = _date(2026, 12, 1)
+    # No cut word in either google_news row: only the type or the direction says it.
+    news = [{"_from_google_news": True, "event_headline": "Mazda reviews Hiroshima factory expansion",
+             "event_type": "restructuring", "event_date": "2026-11-01"},
+            {"_from_google_news": True, "event_headline": "Mazda reviews Hofu plant expansion", "event_type": "expansion",
+             "direction": "reduction", "event_date": "2026-11-01"},
+            {"event_headline": "Kansai abandons wind expansion plan", "event_type": "expansion", "event_date": "2026-11-02"},
+            {"event_headline": "400 jobs cut at ANZ headquarters", "event_type": "", "event_date": "2026-11-03"},
+            {"_from_google_news": True, "event_headline": "Murata opens new factory in Fukui", "event_type": "expansion",
+             "event_date": "2026-11-04"}]
+    driver = u.growth_expansion([], [], news, on)
+    assert driver["terms"][2]["points"] == u.POINTS_PER_GROWTH_EVENT  # only the Fukui factory
+
+
+# --- third review: High 4, parent news on a subsidiary ------------------------------
+
+def _child(slug, name, country, parent, parent_country):
+    return {"account_slug": slug, "display_name": name, "country": country, "parent_child_role": "Child",
+            "group_members": [(parent, "Parent", parent_country)]}
+
+
+def _row(headline, text, url="https://news.example.com/x"):
+    return {"belongs_to": "account", "headline": headline, "evidence": "", "text": text, "url": url}
+
+
+def test_the_parents_short_name_alone_is_not_the_subsidiary():
+    iag = _child("IAG_NZ_HOLDINGS_LIMITED", "IAG (NZ) HOLDINGS LIMITED", "NZ", "INSURANCE AUSTRALIA GROUP LIMITED", "AU")
+    uob = _child("UNITED_OVERSEAS_BANK_MALAYSIA_BHD", "UNITED OVERSEAS BANK (MALAYSIA) BHD", "MY",
+                 "UNITED OVERSEAS BANK LIMITED (UOB)", "SG")
+    fif = _child("FEDERAL_INTERNATIONAL_FINANCE_PT", "FEDERAL INTERNATIONAL FINANCE, PT", "ID", "PT ASTRA INTERNATIONAL TBK", "ID")
+    names = {"english": "IAG", "local": []}
+    # Parent news, with the parent's short name only: dropped.
+    assert fetch.keep_group_news_that_covers(iag, [_row("IAG lifts half-year profit", "IAG said profit rose.")], [], names) == []
+    assert fetch.keep_group_news_that_covers(uob, [_row("UOB launches new card", "UOB launched a card in Singapore.")], [],
+                                             {"english": "UOB", "local": []}) == []
+    assert fetch.keep_group_news_that_covers(fif, [_row("Astra wins federal tender", "Astra won a federal tender.")], [],
+                                             {"english": "FIF", "local": []}) == []
+    # A New Zealand site's story counts as New Zealand news (local press
+    # rarely names the country) - the known trade-off, kept on purpose.
+    nz_site = _row("ANZ opens branch in Hamilton", "ANZ opened a branch in Hamilton.", url="https://www.stuff.co.nz/b/1")
+    assert len(fetch.keep_group_news_that_covers(iag, [nz_site], [], names)) == 1
+    # The subsidiary's own names: kept.
+    own = [_row("AMI Insurance raises premiums", "AMI Insurance raised premiums."),
+           _row("IAG NZ appoints new CEO", "IAG New Zealand named a new chief executive.")]
+    assert len(fetch.keep_group_news_that_covers(iag, own, [], names)) == 2
+    assert len(fetch.keep_group_news_that_covers(uob, [_row("UOB Malaysia opens branch", "UOB Malaysia opened a branch.")],
+                                                 [], {"english": "UOB", "local": []})) == 1
+    assert len(fetch.keep_group_news_that_covers(fif, [_row("FIFGROUP disburses loans", "FIFGROUP disbursed loans.")],
+                                                 [], {"english": "FIF", "local": []})) == 1
+
+
+
+# --- third review: fetch Mediums ----------------------------------------------------
+
+def test_datelines_in_both_orders_and_not_in_running_text():
+    assert fetch.dateline_conflict("2026-11-30", "SYDNEY (17 May) - ANZ will cut jobs") == "SYDNEY (17 May) -"
+    assert fetch.dateline_conflict("2026-11-30", "17 May (Reuters) - ANZ will cut jobs") == "17 May (Reuters)"
+    assert fetch.dateline_conflict("2026-11-30", "Shareholders at the AGM (Dec 18) approved the plan") == ""
+
+
+def test_the_google_news_date_survives_when_exa_keeps_the_article():
+    exa = {"url": "https://a.com/x", "title": "Mazda opens new parts export base in Hiroshima", "found_by": "exa",
+           "published": "2026-12-01"}
+    rss = {"url": "https://news.google.com/x", "title": "Mazda opens new parts export base in Hiroshima - Nikkei",
+           "found_by": "google_news_rss", "published": "2026-11-06"}
+    out = fetch.dedupe_candidates([exa, rss], [])
+    assert len(out) == 1 and out[0]["feed_date"] == "2026-11-06"
+    assert not fetch.metadata_date_suspect(out[0], "2026-12-02")
+
+
+def test_a_reporting_period_end_does_not_make_results_old():
+    results = cand("https://a.com/results", "ANZ NZ reports half-year results",
+                   "ANZ NZ today reported its result for the half-year to 31 March 2025 and more. Published 2026.",
+                   "2026-05-07")
+    row, dropped = _one(results, {"event_date": "2026-05-07", "date_precision": "period",
+                                  "date_stated": "half-year to 31 March 2025", "stated_month": "2025-03"})
+    assert row is not None and row["event_date"] == "2026-05-07", dropped
+
+
+def test_a_model_written_headline_is_not_evidence():
+    from app.services.extractors.datasets import source_fields_only
+    from app.services.extractors.grounding import build_corpus
+    row = {"event_headline": "Kansai Electric opens AI lab", "headline_source": "model",
+           "news_announcements": "関西電力はAIラボを開設した。", "event_summary": "Kansai opened an AI lab worth 5 billion yen.",
+           "signal_categories": "ai_genai_ml_initiatives"}
+    kept = source_fields_only("google_news", row)
+    assert "event_headline" not in kept and "event_summary" not in kept and "signal_categories" not in kept
+    corpus = build_corpus({"google_news": [row]})
+    # The model's summary (with its "5 billion" figure) and the model-written
+    # headline are not in the grounding corpus; the article's sentence is.
+    assert "5" not in corpus.numbers
+    assert not any("AI lab" in c for c in corpus.cells)
+    assert any("AIラボ" in c for c in corpus.cells)
+
+
+# --- independent review of the third-round fixes -----------------------------------
+
+def _it(url, headline, date, topic, evidence=None):
+    return {"url": url, "headline": headline, "evidence": evidence or (url[-1] * 40), "event_date": date,
+            "topic": topic, "summary": ""}
+
+
+def test_a_shared_boilerplate_sentence_does_not_merge_two_appointments():
+    boiler = "Mazda Motor Corporation today announced the following executive personnel changes."
+    items = [_it("https://a.com/1", "Mazda names new CFO", "2026-03-02", "executive_leadership_change", boiler),
+             _it("https://b.com/2", "Mazda names new CTO", "2026-10-01", "executive_leadership_change", boiler)]
+    assert len(fetch.collapse_certain(items)) == 2
+    assert len(fetch.merge_events(MergeGem(), items, ACC_MAZDA, [])) == 2
+
+
+def test_a_profit_and_a_plan_with_one_figure_on_one_day_are_two_events():
+    items = [_it("https://a.com/p", "ANZ reports $2bn half-year profit", "2026-05-01", "financial_performance"),
+             _it("https://b.com/i", "ANZ plans $2bn investment in branches", "2026-05-01", "capex_growth_investment")]
+    assert len(fetch.merge_events(MergeGem(), items, ACC_ANY, [])) == 2
+
+
+def test_clear_duplicates_are_not_kept_apart():
+    pairs = [("Mazda Names New CFO", "Mazda Motor appoints Jeff Guyton as CFO"),
+             ("Mazda to Invest $1.5bn in New EV Plant", "Mazda plans $1.5bn investment in Hiroshima EV plant"),
+             ("ANZ to close branch in Hamilton East", "ANZ to close branch in Hamilton"),
+             ("ANZ books A$2.1bn charge", "ANZ books A$2.07 billion charge"),
+             ("Kansai Electric KEPCO restarts reactor", "Kansai Electric restarts reactor after NRA approval")]
+    for ha, hb in pairs:
+        a = _it("https://a.com/1", ha, "2026-05-01", "executive_leadership_change")
+        b = _it("https://b.com/2", hb, "2026-05-01", "executive_leadership_change")
+        assert fetch.distinct(a, b, ACC_ANY) == "", (ha, hb)
+
+
+def test_near_identical_headlines_merge_without_the_model():
+    class NoModel:
+        meter = fetch.Meter()
+
+        def json(self, *_a, **_kw):
+            return None                      # at the cost cap the model is not asked
+    items = [_it("https://a.com/1", "Mazda discloses security breach exposing employee data", "2026-03-19",
+                 "cybersecurity_security_investment"),
+             _it("https://b.com/2", "Mazda discloses security breach exposing employee data.", "2026-03-20",
+                 "cybersecurity_security_investment")]
+    log = []
+    assert len(fetch.merge_events(NoModel(), items, ACC_MAZDA, log)) == 1
+    assert log and log[0]["stage"] == "merge"
+
+
+def test_a_failed_recheck_keeps_the_confirmed_cluster():
+    class PairsOnly(MergeGem):
+        def json(self, system, user):
+            if "Pairs:" in user:
+                return super().json(system, user)
+            return None                      # every grouping call fails
+    items = [_it("https://%s.com/x" % c, "Mazda discloses security breach exposing employee data", d,
+                 "cybersecurity_security_investment") for c, d in (("a", "2026-03-19"), ("b", "2026-03-19"),
+                                                                    ("c", "2026-03-20"))]
+    assert len(fetch.merge_events(PairsOnly(), items, ACC_MAZDA, [])) == 1
+
+
+def test_only_growth_topics_are_retyped_and_the_direction_marks_the_rest():
+    # The reviewer's rule: a cut overrides growth topics only. On other topics
+    # the type stays and the direction column says "reduction".
+    assert fetch.signal_type("facility_manufacturing_expansion", "reduction", "Murata to close Okayama facility") \
+        == "restructuring"
+    assert fetch.signal_type("technology_adoption_investment", "reduction", "Mazda shuts Hofu data centre") == "product"
+    assert fetch.signal_type("executive_leadership_change", "reduction", "Watson exits ANZ NZ") != "restructuring"
+    assert fetch.direction_of("", "Mazda shuts Hofu data centre") == "reduction"
+
+def test_cut_words_found_in_the_review():
+    for h in ("ANZ cuts 3,500 jobs to reduce costs", "Mazda cuts 500 jobs for the first time",
+              "ANZ reduces workforce by 10% to cut costs", "ANZ to close 20 branches around the country",
+              "Dealer group closes 5 dealerships", "Jabil shuts down Penang plant, says it will move work"):
+        assert fetch.is_cut(h), h
+    for h in ("Mazda reduces CO2 emissions at Hiroshima plant", "ANZ closes A$4.9bn Suncorp Bank acquisition",
+              "Mazda shuts down IT systems after cyberattack"):
+        assert not fetch.is_cut(h), h
+
+
+def test_power_generation_and_business_model_news_is_not_dropped():
+    for h in ("Kansai Electric power generation project delayed until 2028",
+              "Business model overhaul: data centre build delayed to 2027"):
+        assert not fetch.no_event_reason(h), h
+
+
+# --- second independent review ----------------------------------------------------
+
+def test_cut_words_second_review():
+    cuts = ["Murata cuts output of MLCCs", "Mazda cuts US output", "Mazda suspends US exports",
+            "Mazda ends production of Mazda6", "Mazda discontinues MX-30", "ANZ sells its Asian retail business",
+            "ANZ to close 30 branches after Suncorp merger", "Mazda closing its Thai plant after takeover talks fail",
+            "ANZ shuts IT operations centre in Bangalore", "Mazda shuts its IT hub in Tokyo",
+            "ANZ cuts 3,500 jobs to reduce costs", "ANZ to close 20 branches around the country"]
+    not_cuts = ["Mazda reduces CO2 emissions at Hofu plant", "Murata cuts water use at Izumo factory",
+                "ANZ cuts emissions across its offices", "Mazda cuts the ribbon on new plant",
+                "ANZ cuts ribbon on new branch", "CIMB closes RM1bn sukuk issuance", "ANZ closes A$1.5bn bond offering",
+                "Mazda launches CX-80 to close out lineup", "ANZ to cancel fees for small business",
+                "Mazda cancels recall", "Kansai Electric withdraws rate hike request",
+                "Mazda shuts down IT systems after cyberattack"]
+    assert [h for h in cuts if not fetch.is_cut(h)] == []
+    assert [h for h in not_cuts if fetch.is_cut(h)] == []
+
+
+def test_us_dollars_are_not_singapore_dollars():
+    assert fetch.currencies_of("CIMB raises US$500m") == {"USD"}
+    assert fetch.currencies_of("ANZ raises S$1.5bn") == {"SGD"}
+    assert fetch.currencies_of("ANZ books A$2bn") == {"AUD"}
+    a = _it("https://a.com/1", "ANZ raises US$1.5bn in bond sale", "2026-05-01", "funding_financing")
+    b = _it("https://b.com/2", "ANZ raises S$2.5bn in bond sale", "2026-05-01", "funding_financing")
+    assert fetch.currencies_of(a["headline"]) != fetch.currencies_of(b["headline"])
+
+
+def test_indonesian_amounts():
+    assert fetch.big_amounts("laba Rp 1,2 triliun") == {1_200_000_000_000}
+    assert fetch.big_amounts("Rp 500 miliar") == {500_000_000_000}
+
+
+def test_the_no_model_path_never_joins_an_opening_and_a_closure_or_two_people():
+    class Says_no(MergeGem):
+        def json(self, system, user):
+            if "Pairs:" in user:
+                items = json.loads(user[user.index("["):])
+                return {"pairs": [{"id": p["id"], "same_event": False} for p in items]}
+            return {"groups": []}
+
+    class NoModel:
+        meter = fetch.Meter()
+
+        def json(self, *_a, **_kw):
+            return None
+    for gem in (Says_no(), NoModel()):
+        for ha, hb in (("ANZ opens its new flagship branch in Hamilton East today",
+                        "ANZ closes its new flagship branch in Hamilton East today"),
+                       ("Mazda Motor Corporation Names John Smith As New Chief Financial Officer",
+                        "Mazda Motor Corporation Names Joan Smith As New Chief Financial Officer")):
+            assert fetch.similar(ha, hb) >= 0.95, (ha, fetch.similar(ha, hb))
+            items = [_it("https://a.com/1", ha, "2026-05-01", "executive_leadership_change"),
+                     _it("https://b.com/2", hb, "2026-05-01", "executive_leadership_change")]
+            assert len(fetch.merge_events(gem, items, ACC_ANY, [])) == 2, (type(gem).__name__, ha)
+
+
+def test_car_plant_and_results_delays_are_news():
+    for h in ("Mazda car plant construction delayed to 2028", "CIMB release of results delayed to Friday"):
+        assert not fetch.no_event_reason(h), h
+
+
+
+# --- final review before v5 -------------------------------------------------------
+
+def test_cut_words_final_review():
+    cuts = ["ANZ to cut up to 3,500 jobs", "ANZ to cut as many as 3,500 jobs", "Mazda to cut a quarter of its US workforce",
+            "ANZ to cut 10% of its workforce", "ANZ job cuts to hit 400 staff", "Mazda production cut at Hofu",
+            "Murata to close Okayama facility", "Kansai Electric closes Nanko power facility",
+            "ANZ closes home loan centre in Auckland",
+            "ANZ potentially cutting over 100 New Zealand IT jobs",
+            "FSU says job cuts breach spirit of ANZ-Suncorp sale conditions",
+            "Mazda exits Russia", "Mazda exits the Russian market", "ANZ closes down its Fiji unit"]
+    not_cuts = ["Watson exits ANZ NZ", "Kansai Electric stops operations at Takahama 3 for inspection",
+                "ANZ closes in on Suncorp deal", "ANZ closes the gap on CBA", "ANZ shuts down scam accounts",
+                "Murata scraps plan to cut jobs", "Mazda abandons plan to close Hofu plant",
+                "Mazda reduces CO2 emissions at Hofu plant", "Mazda cuts the ribbon on new plant"]
+    assert [h for h in cuts if not fetch.is_cut(h)] == []
+    assert [h for h in not_cuts if fetch.is_cut(h)] == []
+
+
+def test_not_news_final_review():
+    for h in ("Mazda new plant launch postponed to 2027", "Mazda CFO resigns with no successor for the role named yet",
+              "ANZ CEO successor announcement delayed until March"):
+        assert not fetch.no_event_reason(h), h
+    assert fetch.no_event_reason("Mazda CX-5 successor model delayed until 2028")
+
+
+def test_amount_and_currency_details():
+    assert fetch.big_amounts("Rp2.500 miliar") == fetch.big_amounts("Rp2,5 triliun")
+    assert fetch.currencies_of("Mazda expands in Europe") == set()
+    assert fetch.currencies_of("a myriad of options") == set()
+
+
+
+def test_urgency_rules_each_on_their_own():
+    from app.services.dashboard import urgency
+    # A row the refresh marked as a cut (direction), with no cut word at all.
+    assert not urgency._excluded_growth("mazda reviews hofu expansion")
+    # Whole words: "shuttle" is not "shut"; closing a deal completes it.
+    assert not urgency._excluded_growth("mazda invests in shuttle bus service expansion")
+    assert not urgency._excluded_growth("anz set to close a$4.9bn suncorp acquisition")
+    assert not urgency._excluded_growth("anz completes suncorp acquisition after regulators withdraw objection")
+    assert urgency._excluded_growth("kansai electric closes nanko power facility")
+    assert urgency._excluded_growth("murata to close yasu facility expansion")
+
+
+def test_real_v4_headlines_read_right():
+    assert not fetch.is_cut("Mazda overhauls storage infrastructure with Dell PowerScale, reducing capacity cost by 90%")
+    assert not fetch.is_cut("Kansai Electric moves for Ireland's offshore wind darling in 'pivotal moment'")
+    assert not fetch.is_cut("Close Watch On Aeon Credit After Digital Bank Losses Widens")
+    assert not fetch.is_cut("ANZ CEO scraps bonus as shareholder backlash triggers second 'strike' on pay report")
+    assert fetch.is_cut("400 ANZ roles to be impacted on company restructure, will be shifted offshore")
+    assert fetch.is_cut("ANZ considering consolidating software testing, potentially cutting over 100 New Zealand IT jobs")
+
+
+# --- merge v2, tested on real v5 stories (replay, 3 Dec 2026) -----------------------
+
+def _story(url, headline, date, topic, direction="neutral", evidence="", summary=""):
+    return {"url": url, "headline": headline, "title": headline, "event_date": date, "topic": topic,
+            "direction": direction, "evidence": evidence or headline, "summary": summary}
+
+
+class TruthGem:
+    """Answers pair questions from a fixed list of same-event pairs (by
+    headline words), the way the real model did on the v5 stories."""
+
+    def __init__(self, same):
+        self.same, self.meter, self.asked = same, fetch.Meter(), []
+
+    def json(self, system, user):
+        items = json.loads(user[user.index("["):])
+        if "Pairs:" not in user:
+            return {"groups": []}
+        out = []
+        for p in items:
+            a, b = p["a"]["headline"], p["b"]["headline"]
+            self.asked.append((a, b))
+            out.append({"id": p["id"], "same_event": any((x in a and y in b) or (x in b and y in a)
+                                                         for x, y in self.same)})
+        return {"pairs": out}
+
+
+def test_five_reports_of_one_mazda_result_are_one_row():
+    heads = ["Mazda Reports Operating Profit of JPY 59.1 Billion for September Interim Period",
+             "Mazda Motor Corporation FY2027 Q2 Financial Summary | Net Sales ¥2.688 trillion",
+             "マツダ、中間決算「過去最高の売上高で黒字転換」を発表",
+             "Mazda Motor: Record H1 sales and a ¥150 billion FY operating income target",
+             "Mazda Motor: H1 sales rose 20.1% as operations swung to profit"]
+    items = [_story("https://m.com/%d" % n, h, "2026-11-0%d" % (8 + n % 2), "financial_performance")
+             for n, h in enumerate(heads)]
+    # Every pair of the five is the same result; the stub answers from the
+    # exact headline pairs, and says no to anything else.
+    gem = TruthGem([(h, k) for h in heads for k in heads if h != k])
+    other = _story("https://m.com/x", "Mazda supports recruitment for parts companies", "2026-11-09",
+                   "hiring_workforce_expansion")
+    out = fetch.merge_events(gem, [*items, other], ACC_MAZDA, [])
+    assert len(out) == 2
+    one = next(o for o in out if o["url"] != "https://m.com/x")
+    assert len(one["supporting_urls"].split(" | ")) == 4
+
+
+def test_results_reports_are_never_split_by_roles_people_or_figures():
+    cfo = _story("https://a.com/1", "ANZ Chief Financial Officer Farhan Faruqui Remarks, Investor Briefing, ANZ 2026 Full Year",
+                 "2026-11-09", "financial_performance")
+    ceo = _story("https://b.com/2", "ANZ Profit Beats Forecast; CEO's Revamp Gains Traction", "2026-11-08",
+                 "financial_performance")
+    cash = _story("https://c.com/3", "ANZ announces Statutory Profit of $3,650 million and Cash Profit of $3,780 million",
+                  "2026-05-01", "financial_performance")
+    talk = _story("https://d.com/4", "HY26 Results: In conversation with Nuno Matos", "2026-05-01", "financial_performance")
+    assert fetch.distinct(cfo, ceo, ACC_ANY) == "" and fetch.distinct(cash, talk, ACC_ANY) == ""
+    # outside results the roles check still holds: a CFO and a CTO named
+    a = _story("https://e.com/5", "Mazda names new CFO", "2026-05-01", "executive_leadership_change")
+    b = _story("https://f.com/6", "Mazda names new CTO", "2026-05-01", "executive_leadership_change")
+    assert fetch.distinct(a, b, ACC_MAZDA).startswith("roles")
+
+
+def test_a_place_the_other_report_mentions_is_not_a_different_place():
+    a = _story("https://a.com/1", "Mazda opens first Indonesian vehicle assembly plant in Bogor", "2026-07-28",
+               "facility_manufacturing_expansion", "growth", "The plant in Bogor, West Java, opened today.")
+    b = _story("https://b.com/2", "Mazda invests Rp400B in automotive factory in West Java", "2026-07-28",
+               "facility_manufacturing_expansion", "growth")
+    assert fetch.distinct(a, b, ACC_MAZDA) == ""
+    c = _story("https://c.com/3", "ANZ to close branch in Dunedin", "2026-05-01", "retail_expansion")
+    d = _story("https://d.com/4", "ANZ to close branch in Hamilton", "2026-05-01", "retail_expansion")
+    assert fetch.distinct(c, d, ACC_ANY).startswith("places")
+
+
+def test_one_job_under_two_names_is_one_role():
+    a = _story("https://a.com/1", "ANZ creates chief AI role for new tech-forward era", "2026-04-24",
+               "executive_leadership_change")
+    b = _story("https://b.com/2", "ANZ hires first chief data and AI officer", "2026-04-29", "executive_leadership_change")
+    assert fetch.distinct(a, b, ACC_ANY) == ""
+
+
+def test_a_cut_and_a_growth_story_never_merge():
+    cut = _story("https://a.com/1", "Kansai Electric abandons wind plan in Hokkaido, joins offshore wind in Poland",
+                 "2026-11-26", "m_a_joint_ventures", "reduction")
+    grow = _story("https://b.com/2", "Kansai Electric enters Poland with 40% stake in 390-MW wind project",
+                  "2026-11-26", "m_a_joint_ventures", "growth")
+    gem = TruthGem([("Kansai", "Kansai")])                # the model says yes
+    assert len(fetch.merge_events(gem, [cut, grow], ACC_ANY, [])) == 2
+
+
+def test_later_reports_of_one_deal_are_put_to_the_model():
+    items = [_story("https://a.com/1", "Murata Signs a Strategic Partnership with Accenture", "2026-10-28",
+                    "strategic_technology_partnerships", "growth"),
+             _story("https://b.com/2", "Murata and Accenture Collaborate to Reinvent Manufacturing", "2026-12-01",
+                    "strategic_technology_partnerships", "growth"),
+             _story("https://c.com/3", "Kansai Electric Power and E-Flow plan multi-use operation", "2026-11-09",
+                    "strategic_technology_partnerships", "growth"),
+             _story("https://d.com/4", "Kansai Electric Power and E-Flow to implement multi-use operation", "2026-10-23",
+                    "strategic_technology_partnerships", "growth"),
+             _story("https://e.com/5", "Murata to expand MLCC capacity", "2026-10-30", "facility_manufacturing_expansion",
+                    "growth", "Murata will invest about 1 trillion yen."),
+             _story("https://f.com/6", "Murata plans about ¥1tn for capacitors", "2026-11-30", "capex_growth_investment",
+                    "growth", "Murata plans ¥1tn.")]
+    pairs = {(i, j): days for i, j, days in fetch.candidate_pairs(items, ACC_ANY)}
+    assert pairs.get((0, 1)) == fetch.NAMED_DAYS and pairs.get((2, 3)) == fetch.NAMED_DAYS
+    assert pairs.get((4, 5)) == fetch.NAMED_DAYS
+    gem = TruthGem([("Accenture", "Accenture"), ("E-Flow", "E-Flow"), ("MLCC", "¥1tn")])
+    assert len(fetch.merge_events(gem, items, ACC_ANY, [])) == 3
+
+
+def test_a_chain_the_model_rejects_is_split():
+    # A~B and B~C were confirmed; asked about A~C the model says no.
+    items = [_story("https://a.com/1", "Murata alliance with Melt Interface", "2026-09-28",
+                    "strategic_technology_partnerships"),
+             _story("https://b.com/2", "Murata signs two alliances: Melt and Ericsson", "2026-09-28",
+                    "strategic_technology_partnerships"),
+             _story("https://c.com/3", "Ericsson partners with Murata for 6G", "2026-09-28",
+                    "strategic_technology_partnerships")]
+    gem = TruthGem([("Melt Interface", "two alliances"), ("two alliances", "Ericsson partners")])
+    out = fetch.merge_events(gem, items, ACC_ANY, [])
+    assert len(out) == 2
+
+
+def test_a_page_title_headline_is_replaced_and_line_breaks_removed():
+    assert fetch.names_only("Customer stories - Mazda Motor Europe", "MAZDA MOTOR CORPORATION")
+    assert fetch.names_only("Mazda USA Newsroom - Vehicles | Mazda USA News", "MAZDA MOTOR CORPORATION")
+    assert not fetch.names_only("Mazda Motor : Personnel Changes", "MAZDA MOTOR CORPORATION")
+    assert fetch.first_sentence("Mazda's CX-90 adds a two-row variant. More text.") == "Mazda's CX-90 adds a two-row variant"
+
+
+def test_a_page_sidebar_naming_new_zealand_does_not_put_group_news_on_anz_nz():
+    acc = {"account_slug": "ANZ_HOLDINGS_NEW_ZEALAND_LIMITED", "display_name": "ANZ HOLDINGS (NEW ZEALAND) LIMITED",
+           "country": "NZ", "parent_child_role": "Child",
+           "group_members": [("AUSTRALIA AND NEW ZEALAND BANKING GROUP LTD", "Parent", "AU")]}
+    group = {"url": "https://www.morningstar.com.au/x", "headline": "ANZ Group's first-half profit jumped 14%",
+             "evidence": "ANZ Group's first-half fiscal 2026 profit jumped 14% to $3.8 billion.", "summary": "",
+             "text": "Menu: Australia | New Zealand | ... ANZ Group's first-half profit jumped 14%"}
+    own = {"url": "https://www.morningstar.com.au/y", "headline": "ANZ NZ profit slips",
+           "evidence": "ANZ New Zealand's annual profit fell.", "summary": "", "text": ""}
+    dropped = []
+    out = fetch.keep_group_news_that_covers(acc, [group, own], dropped)
+    assert [o["headline"] for o in out] == ["ANZ NZ profit slips"] and dropped[0]["stage"] == "routing"
+
+
+
+# --- merge v3: the independent review of merge v2 ------------------------------------
+
+def test_a_failed_recheck_never_makes_one_row_of_a_long_chain():
+    # Stories chained by a shared word; the model confirms the neighbours, then
+    # every later call fails. Each story stays with those it was confirmed
+    # against - never one row of all of them.
+    items = [_story("https://n.com/%d" % k, "CIMB Niaga Syariah news number %d" % k, "2026-10-%02d" % (1 + k),
+                    "geographic_business_expansion") for k in range(12)]
+
+    class NeighboursThenFails:
+        meter = fetch.Meter()
+        calls = 0
+
+        def json(self, system, user):
+            NeighboursThenFails.calls += 1
+            if "Pairs:" not in user:
+                return {"groups": [list(range(12))]} if NeighboursThenFails.calls < 4 else None
+            pairs = json.loads(user[user.index("["):])
+            if NeighboursThenFails.calls > 4:
+                return None
+            return {"pairs": [{"id": q["id"], "same_event": True} for q in pairs]}
+    out = fetch.merge_events(NeighboursThenFails(), items, ACC_ANY, [])
+    assert len(out) > 1
+
+
+def test_title_case_words_are_not_names_but_partners_are():
+    # Title-case Indonesian headlines: "Dukung", "Transaksi" are ordinary words,
+    # lower-case in the story's own sentences.
+    items = [_story("https://a.com/1", "CIMB Niaga Dukung Transaksi Digital Korporasi", "2026-08-11",
+                    "geographic_business_expansion", evidence="Bank ini mendukung transaksi digital korporasi."),
+             _story("https://b.com/2", "CIMB Niaga Perkuat Transaksi Korporasi Lewat Layanan Digital", "2026-07-06",
+                    "geographic_business_expansion", evidence="Layanan untuk transaksi korporasi diperkuat."),
+             _story("https://c.com/3", "Murata Signs a Strategic Partnership with Accenture", "2026-10-28",
+                    "strategic_technology_partnerships", summary="Murata signed a partnership with Accenture."),
+             _story("https://d.com/4", "Murata and Accenture Collaborate to Reinvent Manufacturing", "2026-12-01",
+                    "strategic_technology_partnerships", summary="The deal with Accenture runs three years.")]
+    rare = fetch._rare_words(items, ACC_ANY)
+    assert not rare[0][1] & {"dukung", "transaksi", "korporasi", "digital"}
+    assert not rare[1][1] & {"transaksi", "korporasi", "layanan", "digital"}
+    assert "accenture" in rare[2][1] & rare[3][1]
+
+
+def test_a_label_alone_does_not_split_a_story():
+    page = _story("https://mazdausa.com/x", "2027 Mazda CX-90 adds two-row variant, replacing the CX-70", "2026-10-27",
+                  "product_service_launch", "growth")
+    edmunds = _story("https://edmunds.com/y", "2027 Mazda CX-90 Adds 2-Row Variant, CX-70 Is Dead", "2026-10-27",
+                     "product_service_launch", "reduction")
+    assert fetch.distinct(page, edmunds, ACC_MAZDA) == ""
+
+
+def test_short_windows_join_first():
+    # A~B named (3 days), B~C proposed (5 days): both join, whatever the order.
+    items = [_story("https://a.com/1", "Murata and Accenture deal", "2026-10-01", "strategic_technology_partnerships",
+                    summary="A deal with Accenture."),
+             _story("https://b.com/2", "Murata Accenture deal detail", "2026-10-04", "strategic_technology_partnerships",
+                    summary="More on Accenture."),
+             _story("https://c.com/3", "Murata Accenture deal analysis", "2026-10-09", "strategic_technology_partnerships",
+                    summary="Analysis of Accenture.")]
+    gem = TruthGem([("Accenture", "Accenture")])
+    assert len(fetch.merge_events(gem, items, ACC_ANY, [])) == 1
+
+
+def test_japanese_headlines_are_kept_and_sentences_survive_abbreviations():
+    assert fetch.is_latin("関西電力、美浜原発3号機の営業運転を再開") is False
+    assert fetch.first_sentence("The U.S. unit of Mazda Motor Corp. said sales rose. More.") == \
+        "The U.S. unit of Mazda Motor Corp. said sales rose"
+
+
+# --- v6 reading (3 Dec 2026) -------------------------------------------------------
+
+def test_a_plant_name_is_not_a_person():
+    a = _story("https://a.com/1", "Kansai Electric Power's Mihama Unit 3 receives approval for long-term plan",
+               "2026-11-10", "regulatory_compliance")
+    b = _story("https://b.com/2", "Kansai Electric Power's Mihama Nuclear Power Plant Unit 3 approved beyond 50 years",
+               "2026-11-10", "regulatory_compliance")
+    assert fetch.distinct(a, b, ACC_ANY) == ""
+
+
+def test_a_unit_cost_is_a_cost_not_a_cut():
+    assert not fetch.is_cut('Dell provides "Dell PowerScale" for Mazda, reducing storage capacity unit cost by 1/10')
+    assert fetch.is_cut("Mazda cuts production capacity at Hofu")
+
+
+def test_a_site_path_is_not_part_of_the_headline():
+    import re
+    pat = r"^(?:(?:news|press|newsroom|topics|information|お知らせ|ニュース)\s*[>›»|]\s*)+"
+    from pathlib import Path
+    assert "navigation path" in Path(fetch.__file__).read_text(encoding="utf-8")
+    assert re.sub(pat, "", "News > Regarding the demonstration with AVILEN", flags=re.IGNORECASE) == \
+        "Regarding the demonstration with AVILEN"

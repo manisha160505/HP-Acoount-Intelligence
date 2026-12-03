@@ -5,6 +5,7 @@ Run: python -m pytest tests/test_live_signals_refresh.py -v
 """
 
 import importlib.util
+import json
 import os
 import sys
 
@@ -160,7 +161,14 @@ def test_one_row_never_spans_events_weeks_apart(monkeypatch):
              {"url": "https://b.com/ceo", "headline": "ANZ NZ picks Kelleher", "event_date": "2026-06-12",
               "topic": "executive_leadership_change"}]
     monkeypatch.setattr(fetch, "_same_event_groups", lambda _gem, _items, ids: [list(ids)])
-    out = fetch.merge_events(None, items)
+
+    class SaysYes:
+        meter = fetch.Meter()
+
+        def json(self, system, user):
+            pairs = json.loads(user[user.index("["):])
+            return {"pairs": [{"id": p["id"], "same_event": True} for p in pairs]}
+    out = fetch.merge_events(SaysYes(), items)
     assert sorted(o["url"] for o in out) == ["https://a.com/ceo", "https://a.com/cro"]
     assert next(o for o in out if o["url"] == "https://a.com/ceo")["supporting_urls"] == "https://b.com/ceo"
 

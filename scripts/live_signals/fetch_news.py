@@ -96,6 +96,7 @@ OUT_COLUMNS = [
     "matched_keywords", "event_summary", "source_publisher", "relevance_confidence",
     "coverage_depth_events_per_account_last_12mo",
     "publication_date", "supporting_urls", "belongs_to", "link_status", "found_by", "date_note", "page_check",
+    "direction", "headline_source",
 ]
 
 # Social posts are not news sources (review N11): a post is the company's own
@@ -388,14 +389,21 @@ def year_supported(event_date: str, text: str, c: dict, v: dict) -> bool:
         return True
     if (c.get("found_by") or "").startswith("google_news") and (c.get("published") or "")[:4] == year:
         return True
+    if (c.get("feed_date") or "")[:4] == year:
+        return True
     return False
 
 
-_MON = "(?i:(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?)"
-# "SYDNEY (May 17)": an upper-case city, then the day in brackets;
-# "May 17 (Reuters)": the day, then the agency.
-_DATELINES = [re.compile(r"\b[A-Z][A-Z .'-]{1,30}\s*\(\s*%s\s+(\d{1,2})\s*\)" % _MON),
-              re.compile(r"\b%s\s+(\d{1,2})\s*\((?i:reuters|bloomberg|afp|ap|dow jones|xinhua)\)" % _MON)]
+_MON = r"(?i:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
+# "SYDNEY (May 17):" or "SYDNEY (17 May) -": an upper-case place, the day in
+# brackets, then the colon or dash that starts the story; "May 17 (Reuters)"
+# or "17 May (Reuters)". Not "the AGM (Dec 18) approved..." (third review).
+_DATELINES = [
+    re.compile(r"\b[A-Z][A-Z .'-]{2,30}\s*\(\s*(?:(?P<m1>%s)\s+(?P<d1>\d{1,2})|(?P<d2>\d{1,2})\s+(?P<m2>%s))\s*\)\s*[:\-–—]"
+               % (_MON, _MON)),
+    re.compile(r"\b(?:(?P<m1>%s)\s+(?P<d1>\d{1,2})|(?P<d2>\d{1,2})\s+(?P<m2>%s))\s*"
+               r"\((?i:reuters|bloomberg|afp|ap|dow jones|xinhua|kyodo|bernama|antara)\)" % (_MON, _MON)),
+]
 
 
 def dateline_conflict(event_date: str, text: str) -> str:
@@ -411,8 +419,9 @@ def dateline_conflict(event_date: str, text: str) -> str:
         m = pat.search(head)
         if not m:
             continue
-        month = next(i for i, name in enumerate(_MONTHS) if name.startswith(m.group(1).lower()[:3])) + 1
-        day = int(m.group(2))
+        mon = (m.group("m1") or m.group("m2") or "").lower()[:3]
+        month = next(i for i, name in enumerate(_MONTHS) if name.startswith(mon)) + 1
+        day = int(m.group("d1") or m.group("d2"))
         best = None
         for year in (d.year - 1, d.year, d.year + 1):
             try:
@@ -454,48 +463,161 @@ _STRONG_CUT = re.compile(
     r"\b(clos(e|es|ed|ing|ure|ures)|shut(s|ting)?\s*down|shuts|cancel\w*|abandon\w*|scrap(s|ped|ping)?|"
     r"withdraw(s|n|al|ing)?|divest\w*|layoffs?|lay(s|ing)?\s+off|laid off|redundanc\w*|retrench\w*|"
     r"decommission\w*|wind(s|ing)?\s+down|stake sale|unit sale|sale of (its|a|the) \w+ (unit|business|stake|division)|"
+    r"discontinu\w*|sell(s|ing)? (off )?(its|a|the) (\w+ ){0,3}(unit|business|stake|division|operations)|"
     r"tutup|menutup|penutupan|phk|pemutusan hubungan kerja|pangkas \w*\s*(karyawan|pegawai|cabang|kantor))\b"
     r"|撤退|中止|閉鎖|売却|廃止|閉店|撤収|人員削減|希望退職|事業縮小", re.IGNORECASE)
 _WEAK_CUT = re.compile(r"\b(cut(s|ting)?|reduc\w*|fewer|shrink\w*|downsiz\w*|trim(s|med|ming)?|slash\w*|"
                        r"efisiensi|kurangi|mengurangi|berkurang)\b|削減|縮小|減らす|集約", re.IGNORECASE)
 _CUT_OBJECT = re.compile(r"\b(jobs?|roles?|staff|employees?|workers?|workforce|headcount|positions?|branch(es)?|"
+                         r"output|exports?|shipments?|shifts?|lines?|"
                          r"stores?|outlets?|offices?|plants?|factor(y|ies)|sites?|capacity|production|operations|"
                          r"dealers?|dealerships?|cabang|kantor|karyawan|pegawai|gerai|atm)\b"
                          r"|人員|社員|従業員|店舗|拠点|工場|生産|販売網|店", re.IGNORECASE)
 
 
-NO_EVENT = re.compile(r"\bnot (due|coming|launching|expected|arriving|planned)\b[^.]{0,30}\b(until|before)\b|"
-                      r"\b(delayed|pushed back|postponed) (until|to|into) (fy|fiscal|20\d\d)|\bno successor\b|"
-                      r"\bsponsor(s|ed|ing|ship)?\b", re.IGNORECASE)
+# "not due until 2030", sponsorships, and a product's launch put off: not
+# something a seller can act on. Narrowed in the third review: "CFO resigns,
+# no successor named" and "plant opening delayed until 2028" are real news.
+_NOT_DUE = re.compile(r"\bnot (due|coming|launching|expected|arriving|planned)\b[^.]{0,30}\b(until|before)\b",
+                      re.IGNORECASE)
+_SPONSOR = re.compile(r"\bsponsor(s|ed|ing|ship)?\b", re.IGNORECASE)
+_DELAY = re.compile(r"\b(delayed|pushed back|postponed)\b[^.]{0,20}\b(until|to|into)\b", re.IGNORECASE)
+_NO_SUCCESSOR = re.compile(r"\bno successor (model|vehicle|before|until|planned)\b", re.IGNORECASE)
+_PRODUCT = re.compile(r"\b(new model|successor model|suv|sedan|hatchback|phone|handset|redesign|"
+                      r"next-gen|next generation|facelift|cx-\d+|mx-\d+)\b", re.IGNORECASE)
+
+
+def no_event_reason(text: str) -> str:
+    for pat in (_NOT_DUE, _SPONSOR, _NO_SUCCESSOR):
+        m = pat.search(text or "")
+        if m:
+            return m.group(0)
+    m = _DELAY.search(text or "")
+    if m and _PRODUCT.search(text or ""):
+        return m.group(0)
+    return ""
 
 
 # Job losses said without a cut word: "400 ANZ roles to be impacted on company
 # restructure, will be shifted offshore", "hundreds of jobs set to be affected".
-_JOB_LOSS = re.compile(r"\b(restructur\w*|offshoring|offshored)\b|\b(shift\w*|mov\w*|send\w*|sent)\b[^.]{0,20}\boffshore\b|"
+_JOB_LOSS = re.compile(r"\b(restructur\w*|offshoring|offshored)\b|\b(shift\w*|mov\w*|send\w*|sent)\b[^.]{0,20}\boffshore\b(?!\s+wind)|"
                        r"\b(jobs?|roles?|positions?|staff|employees|workers)\b[^.]{0,40}\b(affected|impacted|at risk|"
                        r"lost|axed|slashed|shed|to go|will go|eliminated|made redundant)\b|"
                        r"\b(shed\w*|ax(e|es|ed|ing)|slash\w*)\b[^.]{0,30}\b(jobs?|roles?|staff|positions?)\b",
                        re.IGNORECASE)
 
 
+# Third review, High 3: the word list was wrong both ways.
+_NOT_A_CUT = re.compile(r"noise[- ]?cancel\w*", re.IGNORECASE)
+# "closes A$4.9bn Suncorp Bank acquisition": closing a deal completes it.
+_CLOSE_DEAL = re.compile(r"\b(acquisition|deal|transaction|funding round|round of funding|funding|financing|"
+                         r"purchase|merger|takeover|sale of (its|the|a) (stake|unit|business)|issuance|issue|"
+                         r"bonds?|notes|sukuk|offering|ipo|placement|tranche)\b", re.IGNORECASE)
+# "shuts down systems after cyberattack": an incident, not a closure.
+_SHUT_SYSTEMS = re.compile(r"\b(systems?|servers?|networks?|website|online services|app|portal|accounts?|scams?|"
+                           r"websites?)\b", re.IGNORECASE)
+# "reduces CO2 emissions at Hiroshima plant": a saving, not a cut.
+_SAVING = re.compile(r"\b(emissions?|co2|carbon|energy|costs?|time|waste|paper|plastic|water|footprint|ribbon|"
+                     r"use|usage|consumption|fees?|prices?|rates?|risk|debt)\b|排出|コスト|時間",
+                     re.IGNORECASE)
+# Missed before: "exits Russia", "halts production", "pulls out of Myanmar".
+_EXIT = re.compile(r"\bexit(s|ed|ing)?\s+(from\s+)?(the\s+)?((\w+\s+)?(market|business|operations)|"
+                   r"Russia|China|India|Myanmar|Japan|Indonesia|Malaysia|Thailand|Vietnam|the Philippines|Singapore|"
+                   r"Australia|New Zealand|Korea|Europe|Brazil|Mexico|Africa|Argentina|Turkey)\b|"
+                   r"\b(halt|suspend|stop|cease|end)(s|ed|ped|ping|ing)?\s+(\w+\s+)?(production|operations|output|"
+                   r"manufacturing|services|exports?|shipments?)\b|\bpull(s|ed|ing)?\s+out\s+of\b", re.IGNORECASE)
+
+
+# Where the cut word's own phrase ends: "cuts emissions | at Hofu plant".
+_PHRASE_END = re.compile(r"\s(at|in|across|on|for|after|following|amid|despite|from|with|by|because)\s|[,.;:](?=\s|$)")
+# "scraps plan to cut jobs", "abandons plan to close Hofu plant": a cut called off.
+_REVERSAL = re.compile(r"\b(scrap|abandon|cancel|drop|shelve|withdraw|revers|halt|rule[sd]? out|back(s|ed)? away from)\w*\s+"
+                       r"(\w+\s+){0,2}(plans?\s+(to|for)\s+(cut|close|shut|axe|exit|sell|lay)|(job\s+)?cuts?\b|"
+                       r"closures?|layoffs?|redundanc)", re.IGNORECASE)
+# "stops operations at Takahama 3 for inspection": a pause, not a cut.
+_TEMPORARY = re.compile(r"\b(inspection|maintenance|temporar\w*|typhoon|earthquake|outage|refuel\w*|safety checks?|"
+                        r"strike|holiday|shortage|cyber\w*|hack\w*|ransomware)\b", re.IGNORECASE)
+# "closes in on", "closes the gap", "closes higher": not a closure.
+_CLOSE_IDIOM = re.compile(r"\s*(in on|the gap|ranks|higher|lower|up\b|flat|at a|out\b|ahead|watch)", re.IGNORECASE)
+# Cancelling a fee, a recall or a request is not a cut.
+_NOT_CUT_OBJECT = re.compile(r"\b(fees?|charges?|recalls?|requests?|applications?|appeals?|lawsuits?|suits?|"
+                             r"rate hikes?|price hikes?|tariffs?|ribbon|gap|deficit|debt|losses|loss|prices?|"
+                             r"rates?|interest|plans? to|objections?|bonus\w*|pay)\b", re.IGNORECASE)
+_CJK = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
+
+
+def _phrase_after(text: str, end: int, limit: int = 45) -> str:
+    rest = text[end:end + limit]
+    m = _PHRASE_END.search(rest)
+    return rest[:m.start()] if m else rest
+
+
 def is_cut(headline: str) -> bool:
-    text = headline or ""
-    if _STRONG_CUT.search(text) or _JOB_LOSS.search(text):
+    """A closure, exit, sale or cut of jobs, sites or capacity, read from the
+    words; the object of the cut word decides ("cuts up to 3,500 jobs" and
+    "job cuts" are cuts; "cuts CO2 emissions at Hofu plant", "cuts the
+    ribbon" and "scraps plan to cut jobs" are not)."""
+    text = _NOT_A_CUT.sub(" ", headline or "")
+    if _REVERSAL.search(text):
+        return False
+    for m in _STRONG_CUT.finditer(text):
+        word = m.group(0).lower()
+        phrase = _phrase_after(text, m.end())
+        if word.startswith("clos") and (_CLOSE_DEAL.search(phrase) or _CLOSE_IDIOM.match(text[m.end():])):
+            continue
+        if word.startswith("shut") and _SHUT_SYSTEMS.search(phrase[:30]):
+            continue
+        if word.startswith(("cancel", "withdraw", "abandon", "scrap")) and _NOT_CUT_OBJECT.search(phrase):
+            continue
+        return True
+    if _JOB_LOSS.search(text):
+        return True
+    if _EXIT.search(text) and not _TEMPORARY.search(text):
         return True
     for m in _WEAK_CUT.finditer(text):
-        window = text[max(0, m.start() - 60):m.end() + 60]
-        if _CUT_OBJECT.search(window):
-            return True
+        if _CJK.search(m.group(0)):
+            # Japanese: no spaces to read a phrase; the object must stand
+            # right before the cut word ("人員削減", "生産縮小").
+            before = text[max(0, m.start() - 6):m.start()]
+            if _CUT_OBJECT.search(before) and not _SAVING.search(before):
+                return True
+            continue
+        phrase = _phrase_after(text, m.end())
+        saving = _SAVING.search(phrase) or _NOT_CUT_OBJECT.search(phrase)
+        obj = _CUT_OBJECT.search(phrase)
+        if obj and _SAVING.search(" ".join(phrase[obj.end():].split()[:2])):
+            # "capacity cost", "capacity unit cost" (v6: Dell storage at Mazda)
+            obj = None                                     # "capacity cost", "production costs": a cost
+        if obj and (saving is None or saving.start() > obj.start()):
+            return True                                    # "cut up to 3,500 jobs to reduce costs"
+        before = text[max(0, m.start() - 25):m.start()]
+        prior = list(_CUT_OBJECT.finditer(before))
+        if prior and not before[prior[-1].end():].strip() and saving is None:
+            return True                                    # "job cuts", "production cut at Hofu"
     return False
 
 
 def direction_of(said: str, *headlines: str) -> str:
-    """growth / reduction / neutral, from the headline (#16): job cuts,
-    closures, cancellations, decommissioning, divestments are "reduction"
-    whatever topic the model chose; a cost saving or a smaller part is not."""
-    if any(is_cut(h) for h in headlines):
+    """growth / reduction / neutral: the model's answer together with the
+    words of the headline (third review). Only growth types are ever turned
+    into restructuring (signal_type), so a model's "reduction" on a launch or
+    a results row changes nothing."""
+    if said == "reduction" or any(is_cut(h) for h in headlines):
         return "reduction"
     return "growth" if said == "growth" else "neutral"
+
+
+GROWTH_TYPES = {"expansion", "hiring"}
+
+
+def signal_type(topic: str, direction: str, headline: str = "") -> str:
+    """The event type the dashboard reads: a cut on a growth topic (a plant
+    closure under facility expansion, job cuts under hiring, a cancelled
+    project under capex) is restructuring; any other topic keeps its type."""
+    base = TOPIC_EVENT_TYPE[topic]
+    # Growth topics only, as the review asked: a cut on any other topic keeps
+    # its type and is marked by the direction column, which Urgency reads.
+    return "restructuring" if direction == "reduction" and base in GROWTH_TYPES else base
 
 
 def states_something(evidence: str, title: str) -> bool:
@@ -550,7 +672,25 @@ _COMPANY_WORDS = {"the", "company", "co", "ltd", "limited", "inc", "incorporated
 
 
 _GENERIC_PAGE_WORDS = {"newsroom", "news", "press", "release", "releases", "vehicles", "home", "blog", "media",
-                       "centre", "center", "products", "events", "updates", "update", "announcements", "about", "us"}
+                       "centre", "center", "products", "events", "updates", "update", "announcements", "about", "us",
+                       "customer", "customers", "stories", "story", "case", "studies", "study"}
+
+
+def first_sentence(text: str, limit: int = 140) -> str:
+    """The summary's first sentence, cut at a word within the limit."""
+    text = " ".join((text or "").split())
+    for m in re.finditer(r"(?<=[.!?。])\s|(?<=。)", text):
+        before = text[:m.start()].rstrip()
+        last = before.split(" ")[-1] if before else ""
+        # not at "U.S." or "Corp." or "Co."
+        if re.fullmatch(r"(?:[A-Z]\.)+|(?:Corp|Inc|Ltd|Co|Bhd|Tbk|Pty|Mr|Ms|Dr|St|No|vs|Jan|Feb|Mar|Apr|Jun|Jul|Aug|"
+                        r"Sep|Sept|Oct|Nov|Dec)\.", last):
+            continue
+        text = before
+        break
+    if len(text) > limit:
+        text = text[:limit].rsplit(" ", 1)[0]
+    return text.rstrip(" .")
 
 
 def names_only(title: str, account: str) -> bool:
@@ -760,12 +900,11 @@ _RSS_LAST = [0.0]
 
 
 def _exa_contents(self, urls: list[str]) -> dict[str, str]:
-    """Page text by normalised URL, fetched fresh where Exa can."""
+    """Page text by normalised URL, fetched fresh where Exa can. Not stopped
+    by the cost cap: it is the last check of rows already paid for (about
+    USD 0.001 a page), and stopping it lost checked rows (third review)."""
     out: dict[str, str] = {}
     for start in range(0, len(urls), 20):
-        if self.meter.at_hard_cap():
-            self.meter.add(skipped_cap=1)
-            break
         chunk = urls[start:start + 20]
         self.meter.add(exa_calls=1)
         try:
@@ -777,12 +916,28 @@ def _exa_contents(self, urls: list[str]) -> dict[str, str]:
             self.meter.error("exa contents: %s" % exc)
             continue
         self.meter.add(exa_usd=float(((body.get("costDollars") or {}).get("total")) or 0))
+        failed = {norm_url(st.get("id") or "") for st in body.get("statuses") or []
+                  if isinstance(st, dict) and str(st.get("status", "")).lower() not in ("success", "")}
         for res in body.get("results") or []:
-            out[norm_url(res.get("url") or res.get("id") or "")] = res.get("text") or ""
+            url = norm_url(res.get("url") or res.get("id") or "")
+            if url not in failed:
+                out[url] = res.get("text") or ""
     return out
 
 
 Exa.contents = _exa_contents
+
+
+_CONSENT = re.compile(r"\b(accept (all )?cookies|cookie (policy|settings|consent)|we use cookies|enable javascript|"
+                      r"verify you are (a )?human|access denied|subscribe to (continue|read)|sign in to (continue|read))\b",
+                      re.IGNORECASE)
+
+
+def looks_like_consent_page(text: str) -> bool:
+    """A cookie wall, bot check or paywall instead of the article: the page
+    was not read, which says nothing about the row (third review)."""
+    head = (text or "")[:1500]
+    return bool(_CONSENT.search(head)) and len(text or "") < 3000
 
 
 def _rss_pace() -> None:
@@ -1128,29 +1283,45 @@ def dedupe_candidates(cands: list[dict], dropped: list[dict] | None = None) -> l
     """Exact duplicates only (same URL, or same headline). Same-event merging
     happens after validation, when the content is known."""
     seen_url, seen_title, out = set(), set(), []
+    by_title: dict[str, dict] = {}
     # Exa first: it carries the article text and the publisher URL.
     for c in sorted(cands, key=lambda c: 0 if c["found_by"] == "exa" else 1):
         u, t = norm_url(c["url"]), norm_title(c["title"])
+        if c["url"] and t in by_title:
+            keep_feed_date(by_title[t], c)
         if not c["url"] or not t or u in seen_url or t in seen_title:
             if dropped is not None and c["url"] and t:
                 dropped.append({**c, "stage": "search", "reason": "duplicate (same link or headline)"})
             continue
         seen_url.add(u)
         seen_title.add(t)
+        by_title.setdefault(t, c)
         out.append(c)
     # An RSS item whose headline matches an Exa result is the same article -
     # when the figures and acronyms agree too (#13: "names new CFO" is not
     # "names new CTO"). What is dropped here is logged.
-    exa_titles = [c["title"] for c in out if c["found_by"] == "exa"]
+    exa_items = [c for c in out if c["found_by"] == "exa"]
     kept = []
     for c in out:
         twin = None if c["found_by"] == "exa" else next(
-            (t for t in exa_titles if similar(c["title"], t) > 0.85 and _key_tokens(c["title"]) == _key_tokens(t)), None)
+            (x for x in exa_items if similar(c["title"], x["title"]) > 0.85
+             and _key_tokens(c["title"]) == _key_tokens(x["title"])), None)
         if twin is None:
             kept.append(c)
-        elif dropped is not None:
-            dropped.append({**c, "stage": "search", "reason": "same_article_as (%s)" % twin[:80]})
+            continue
+        keep_feed_date(twin, c)
+        if dropped is not None:
+            dropped.append({**c, "stage": "search", "reason": "same_article_as (%s)" % twin["title"][:80]})
     return kept
+
+
+def keep_feed_date(kept: dict, other: dict) -> None:
+    """When an Exa result and a Google News item are the same article and the
+    Exa one is kept, the Google News date - the publisher's own - goes with
+    it (third review: it was lost, and the story could be dropped for having
+    only an untrusted search date)."""
+    if (other.get("found_by") or "").startswith("google_news") and other.get("published") and not kept.get("feed_date"):
+        kept["feed_date"] = other["published"]
 
 
 def triage(gem: Gemini, acc: dict, cands: list[dict], dropped: list[dict]) -> list[dict]:
@@ -1262,7 +1433,7 @@ def metadata_date_suspect(c: dict, run_date: str) -> bool:
     or the day of the run / the day before - a crawl date, not a news date.
     Google News dates come from the publisher feed and are kept."""
     found_by = c.get("found_by") or ""
-    if found_by.startswith("google_news"):
+    if found_by.startswith("google_news") or c.get("feed_date"):
         return False
     # H4: a Google Search answer's date is the model's own guess (often the
     # 1st of a month), and a company page's date is often when it was last
@@ -1365,7 +1536,8 @@ def validate(gem: Gemini, acc: dict, cands: list[dict], cutoff: str, dropped: li
         # a crawl date) is the publication date; the model's answer is checked
         # against it, not the other way round.
         link_day, link_precision = url_date(c["url"])
-        source_date = (link_day if link_precision == "day" else "") or ("" if suspect else c["published"])
+        source_date = (link_day if link_precision == "day" else "") or c.get("feed_date") \
+            or ("" if suspect else c["published"])
         if link_day and (month_end(link_day) if link_precision == "month" else link_day) < cutoff:
             dropped.append({**c, "stage": stage, "reason": "old_article (link dated %s)" % link_day})
             continue
@@ -1401,7 +1573,9 @@ def validate(gem: Gemini, acc: dict, cands: list[dict], cutoff: str, dropped: li
         precision = clean(v.get("date_precision")).lower()
         if precision in ("month", "period"):
             stated = stated_month(clean(v.get("stated_month")), clean(v.get("date_stated")))
-            if stated and month_end(stated + "-01") < cutoff:
+            # A reporting period's end ("half-year to 31 March") is not when
+            # the event happened, so it does not decide age (third review).
+            if precision == "month" and stated and month_end(stated + "-01") < cutoff:
                 dropped.append({**c, "stage": stage, "reason": "old_event (article gives %s)" % stated})
                 continue
             date_note = "the article gives only %s (%s); shown at the day it was reported" % (
@@ -1416,9 +1590,15 @@ def validate(gem: Gemini, acc: dict, cands: list[dict], cutoff: str, dropped: li
             # dated that same day confirms it.
             if event_date and is_placeholder_date(event_date) and source_date != event_date \
                     and not date_in_text(event_date, clean(v.get("evidence"))):
+                read_date = iso_date(v.get("publication_date"))
                 if source_date and not is_placeholder_date(source_date):
                     date_note = "the article states no day; shown at the day it was published"
                     event_date = source_date
+                elif clean(v.get("date_basis")) == "article_text" and read_date and read_date != event_date \
+                        and not is_placeholder_date(read_date):
+                    # The day printed on the article itself, as the model read it.
+                    date_note = "the article states no day; shown at the article's own date"
+                    event_date = read_date
                 else:
                     dropped.append({**c, "stage": stage, "reason": "placeholder_date (%s)" % event_date})
                     continue
@@ -1457,12 +1637,12 @@ def validate(gem: Gemini, acc: dict, cands: list[dict], cutoff: str, dropped: li
             dropped.append({**c, "stage": stage, "reason": "old_event"})
             continue
         topic = clean(v.get("topic"))
-        no_event = NO_EVENT.search(" ".join((c["title"], clean(v.get("headline")))))
+        no_event = no_event_reason(" ".join((c["title"], clean(v.get("headline")))))
         if no_event:
             # Classes the review flagged twice: a model that will NOT come
             # before a year, and sponsorships - not something the company did
             # that a seller can act on.
-            dropped.append({**c, "stage": stage, "reason": "no_topic_fits (%s)" % no_event.group(0)[:40]})
+            dropped.append({**c, "stage": stage, "reason": "no_topic_fits (%s)" % no_event[:40]})
             continue
         if topic not in PERIPHERAL_AREAS:
             # N6: nothing fits, so it is not a signal; never a guessed topic.
@@ -1473,19 +1653,29 @@ def validate(gem: Gemini, acc: dict, cands: list[dict], cutoff: str, dropped: li
         # English headline only for other scripts and for page titles that are
         # a file name or a site's generic page title.
         own = strip_publisher(c["title"])
+        headline_source = "article"
         if is_latin(own) and not looks_like_filename(own) and len(own) >= 25 \
                 and not names_only(own, acc.get("display_name", "")) and names_company(own, acc):
             headline = own
         else:
+            headline_source = "model"
             headline = clean(v.get("headline")) or own
-            if looks_like_filename(headline):
-                headline = clean(v.get("summary"))[:140]
+            if looks_like_filename(headline) or (is_latin(headline) and names_only(headline, acc.get("display_name", ""))):
+                # The model echoed the page title ("Mazda USA Newsroom -
+                # Vehicles", v5): its summary's first sentence says what happened.
+                headline = first_sentence(clean(v.get("summary")))
+        # Page titles can carry line breaks ("... Hub\n | Product & Event News", v5)
+        # and a site's navigation path ("News > Regarding the ...", v6).
+        headline = " ".join(headline.split())
+        headline = re.sub(r"^(?:(?:news|press|newsroom|topics|information|お知らせ|ニュース)\s*[>›»|]\s*)+", "",
+                          headline, flags=re.IGNORECASE)
         item = {**c, "topic": topic, "event_date": event_date, "publication_date": publication_date,
                 "headline": headline, "evidence": clean(v.get("evidence")),
                 "summary": clean(v.get("summary")),
                 # N11: the outlet is the link's site, not a name from a feed.
                 "publisher": host(c["url"]) or c.get("publisher", ""),
                 "date_note": date_note,
+                "headline_source": headline_source,
                 "direction": direction_of(clean(v.get("direction")), c["title"], clean(v.get("headline"))),
                 "belongs_to": clean(v.get("belongs_to")) or "account",
                 "about_account": clean(v.get("about_account")),
@@ -1640,6 +1830,7 @@ def headline_check(gem: Gemini, acc: dict, items: list[dict], dropped: list[dict
     # when a second, narrower question confirms it is that very occurrence
     # and not a later step (v4 check: a 2026 customer move after a 2022
     # merger was flagged by the first question).
+    checked = set(verdicts)  # rows the model actually answered for
     screened = old_event_screen(gem, acc, items)
     for i in range(len(items)):
         v = verdicts.setdefault(i, {})
@@ -1654,7 +1845,7 @@ def headline_check(gem: Gemini, acc: dict, items: list[dict], dropped: list[dict
     for i, it in enumerate(items):
         v = verdicts.get(i) or {}
         said = iso_date(v.get("article_event_date"))
-        if not v and gem.meter.at_hard_cap():
+        if i not in checked and gem.meter.at_hard_cap():
             dropped.append({**it, "title": it["headline"], "stage": "headline_check", "reason": "skipped_cap (not checked)"})
         elif as_bool(v.get("same_story")) is False:
             dropped.append({**it, "title": it["headline"], "stage": "headline_check",
@@ -1738,9 +1929,7 @@ def page_check(exa: "Exa", items: list[dict], dropped: list[dict]) -> list[dict]
     out = []
     for it in items:
         text = pages.get(norm_url(it["url"]))
-        if text is None and exa.meter.at_hard_cap():
-            dropped.append({**it, "title": it["headline"], "stage": "page_check", "reason": "skipped_cap (not checked)"})
-        elif text is None or len(text) < 200:
+        if text is None or len(text) < 200 or looks_like_consent_page(text):
             it["page_check"] = "page not readable"
             out.append(it)
         elif is_verbatim(it.get("evidence", ""), text):
@@ -1788,13 +1977,16 @@ def read_previous(path: Path, cutoff: str) -> list[dict]:
     return rows
 
 
-def _same_event_groups(gem: Gemini, items: list[dict], ids: list[int]) -> list[list[int]]:
-    """One model call over a small set of items; groups in the caller's ids."""
+def _same_event_groups(gem: Gemini, items: list[dict], ids: list[int]) -> list[list[int]] | None:
+    """One model call over a small set of items; groups in the caller's ids,
+    or None when the call failed."""
     if len(ids) < 2:
         return []
     res = gem.json(MERGE_SYSTEM + UNTRUSTED, "Items:\n" + items_json(
         [{"id": n, "event_date": items[i]["event_date"], "headline": items[i]["headline"],
-          "summary": items[i].get("summary", "")[:160]} for n, i in enumerate(ids)])) or {}
+          "summary": items[i].get("summary", "")[:160]} for n, i in enumerate(ids)]))
+    if not isinstance(res, dict):
+        return None
     raw = res.get("groups") if isinstance(res.get("groups"), list) else []
     groups = []
     for group in raw:
@@ -1806,8 +1998,9 @@ def _same_event_groups(gem: Gemini, items: list[dict], ids: list[int]) -> list[l
     return groups
 
 
-_AMOUNT = re.compile(r"(\d+(?:[.,]\d+)?)\s*(trillion|tn|兆|billion|bn|十億)", re.IGNORECASE)
-_SCALE = {"trillion": 1e12, "tn": 1e12, "兆": 1e12, "billion": 1e9, "bn": 1e9, "十億": 1e9}
+_AMOUNT = re.compile(r"(\d+(?:[.,]\d+)?)\s*(trillion|triliun|tn|兆|billion|miliar|bn|十億)", re.IGNORECASE)
+_SCALE = {"trillion": 1e12, "triliun": 1e12, "tn": 1e12, "兆": 1e12, "billion": 1e9, "miliar": 1e9, "bn": 1e9,
+          "十億": 1e9}
 
 
 def big_amounts(text: str) -> set[int]:
@@ -1816,7 +2009,13 @@ def big_amounts(text: str) -> set[int]:
     out = set()
     for m in _AMOUNT.finditer(text or ""):
         try:
-            out.add(int(float(m.group(1).replace(",", "")) * _SCALE[m.group(2).lower()]))
+            num = m.group(1)
+            # "1,2 triliun": a decimal comma (one or two digits), not thousands.
+            scale = m.group(2).lower()
+            if re.fullmatch(r"\d+\.\d{3}", num) and scale in ("miliar", "triliun"):
+                num = num.replace(".", "")          # "Rp2.500 miliar": an Indonesian thousands dot
+            num = num.replace(",", ".") if re.fullmatch(r"\d+,\d{1,2}", num) else num.replace(",", "")
+            out.add(int(float(num) * _SCALE[m.group(2).lower()]))
         except (ValueError, KeyError):
             continue
     return out
@@ -1827,27 +2026,205 @@ _NOT_PERSON = {"New Zealand", "Chief Executive", "Chief Executive Officer", "Chi
                "Head Office", "Federal Court", "Group Treasurer"}
 
 
-def person_names(text: str) -> set[str]:
-    """Two or three capitalised words in a row that look like a person's
-    name ("Antonia Watson", "Ben Kelleher")."""
-    out = set()
-    for m in re.finditer(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b", text or ""):
-        words = m.group(0).split()
-        # Every pair of neighbouring words: "Antonia Watson Exits" holds "Antonia Watson".
-        for a, b in zip(words, words[1:]):
-            name = "%s %s" % (a, b)
-            if name not in _NOT_PERSON and not any(w in _COMPANY_WORDS for w in name.lower().split()):
-                out.add(name)
+_ROLE_WORDS = {"chief executive": "CEO", "chief financial": "CFO", "chief technology": "CTO", "chief operating": "COO",
+               "chief information security": "CISO", "chief information": "CIO", "chief risk": "CRO",
+               "chief marketing": "CMO", "chief human": "CHRO", "chief data": "CDO", "chief digital": "CDO",
+               "chief ai": "CAIO", "chief people": "CPO", "treasurer": "TREASURER", "chair": "CHAIR",
+               "president": "PRESIDENT", "managing director": "MD"}
+_ROLE_ACRONYMS = {"CEO", "CFO", "CTO", "COO", "CIO", "CISO", "CRO", "CMO", "CHRO", "CDO", "CAIO", "CPO", "MD"}
+_MONTH_WORDS = {m.capitalize() for m in _MONTHS} | {m[:3].capitalize() for m in _MONTHS}
+
+
+def roles_of(text: str) -> set[str]:
+    """Executive roles named in a headline: "new CFO" and "chief financial
+    officer" are both CFO."""
+    out = {w for w in re.findall(r"\b[A-Z]{2,5}\b", text or "") if w in _ROLE_ACRONYMS}
+    low = (text or "").lower()
+    for words, role in _ROLE_WORDS.items():
+        if re.search(r"\b%s\b" % re.escape(words), low):
+            out.add(role)
+    if "CISO" in out:
+        out.discard("CIO")
     return out
 
 
-def collapse_certain(items: list[dict]) -> list[dict]:
-    """Reports that are certainly one event, merged before any model call
-    (v4 batch 1): the same evidence sentence (one press release on two sites,
-    whatever dates the sites give it), or the same large amount within two
-    days (Murata's ¥1tn plan, reported as "1 trillion yen", "¥1tn" and
-    "1兆円"). The earliest report with a working link is kept; the others
-    become its supporting links."""
+def is_title_case(text: str) -> bool:
+    """"Mazda Names New CFO": every word capitalised, so capitals say nothing
+    about names or places."""
+    words = [w for w in re.findall(r"[A-Za-z][A-Za-z'-]*", text or "") if len(w) > 3]
+    return len(words) >= 3 and sum(w[0].isupper() for w in words) / len(words) >= 0.75
+
+
+_NOT_PLACE = {"new", "the", "its", "his", "her", "their", "our", "an", "a", "this", "that"}
+
+
+def places_of(text: str) -> set[str]:
+    """Places a headline names after in/at ("branch in Hamilton"); nothing
+    from a title-case headline."""
+    if is_title_case(text):
+        return set()
+    out = set()
+    for m in re.finditer(r"\b(?:in|at)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)", text or ""):
+        place = m.group(1)
+        if place.split()[0] not in _MONTH_WORDS and place.lower() not in _NOT_PLACE:
+            out.add(place.lower())
+    return out
+
+
+def _places_differ(pa: set[str], pb: set[str]) -> bool:
+    """"Hamilton East" and "Hamilton" are one place; "Hamilton" and "Dunedin" two."""
+    ta = {w for p_ in pa for w in p_.split()}
+    tb = {w for p_ in pb for w in p_.split()}
+    return bool(pa and pb and not ta & tb)
+
+
+def _company_words(acc: dict | None) -> set[str]:
+    names = [(acc or {}).get("display_name", ""), *((acc or {}).get("aliases") or [])]
+    return {w for n in names for w in re.findall(r"[a-z]+", (n or "").lower()) if len(w) >= 3} | _COMPANY_WORDS
+
+
+def person_names(text: str, exclude: set[str] | None = None) -> set[str]:
+    """Two capitalised words in a row that look like a person's name
+    ("Antonia Watson"). Pairs that contain a word of the company's own name
+    ("Mazda Motor") or a role are not people (third review: "Mazda Motor
+    names new CFO" and "... new CTO" shared the "person" Mazda Motor)."""
+    skip = (exclude or set()) | _COMPANY_WORDS
+    out = set()
+    for m in re.finditer(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b", text or ""):
+        words = m.group(0).split()
+        for a, b in zip(words, words[1:]):
+            name = "%s %s" % (a, b)
+            if name in _NOT_PERSON or any(w in skip for w in name.lower().split()) or a in _MONTH_WORDS:
+                continue
+            out.add(name)
+    return out
+
+
+def _full_text(it: dict) -> str:
+    return " ".join((it.get("headline") or "", it.get("title") or "", it.get("evidence") or "",
+                     it.get("summary") or "")).lower()
+
+
+# One job under several names: "chief AI officer", "chief data and AI officer".
+_ROLE_FAMILY = {"CAIO": "DATA_AI", "CDO": "DATA_AI", "CDAO": "DATA_AI"}
+
+
+def _role_families(roles: set[str]) -> set[str]:
+    return {_ROLE_FAMILY.get(r, r) for r in roles}
+
+
+def distinct(a: dict, b: dict, acc: dict | None = None, strong_only: bool = False) -> str:
+    """Why two items cannot be one event, or "": they name different roles
+    (CFO / CTO), places (Hamilton / Dunedin) or people, a result and a plan,
+    or different large amounts or product codes. Checked for every merge,
+    the model's included (third review, High 1).
+
+    Replayed on real v5 stories (3 Dec 2026), the first version kept apart
+    reports the model rightly called one event: "plant in Bogor" and
+    "factory in West Java", five write-ups of one Mazda result quoting
+    different figures. So a place or person sets two items apart only when
+    the other item never mentions it, and two results reports of the same
+    company are left to the model entirely (a CFO's remarks and a CEO's
+    comments on one result are one event).
+
+    strong_only: roles, places and people only - what is checked between
+    every member of two groups being joined; the weaker signals (a result
+    and a plan, amounts, codes) are checked on the pair being compared."""
+    if a.get("topic") == b.get("topic") == "financial_performance":
+        return ""
+    ta = " ".join((a.get("headline") or "", a.get("evidence") or ""))
+    tb = " ".join((b.get("headline") or "", b.get("evidence") or ""))
+    fa, fb = _full_text(a), _full_text(b)
+    ra, rb = _role_families(roles_of(a.get("headline"))), _role_families(roles_of(b.get("headline")))
+    if ra and rb and not ra & rb:
+        return "roles %s / %s" % (sorted(ra), sorted(rb))
+    pa, pb = places_of(a.get("headline")), places_of(b.get("headline"))
+    if _places_differ(pa, pb) and not any(p_ in fb for p_ in pa) and not any(p_ in fa for p_ in pb):
+        return "places %s / %s" % (sorted(pa), sorted(pb))
+    exclude = _company_words(acc)
+    na, nb = person_names(a.get("headline"), exclude), person_names(b.get("headline"), exclude)
+    titled = is_title_case(a.get("headline")) or is_title_case(b.get("headline"))
+    # Names matter for appointments and departures; elsewhere two capitalised
+    # words are as often a plant ("Mihama Unit", v6) as a person.
+    leadership = TOPIC_TO_GROUP.get(a.get("topic")) == TOPIC_TO_GROUP.get(b.get("topic")) == "leadership"
+    if leadership and na and nb and not na & nb and not titled \
+            and not any(n.lower() in fb for n in na) and not any(n.lower() in fa for n in nb):
+        return "people %s / %s" % (sorted(na), sorted(nb))
+    # A cut and a growth story are never one event: one Kansai article reported
+    # leaving a Hokkaido wind plan and buying into a Polish one, and joined to
+    # the Polish reports it hid the withdrawal (replay, 3 Dec 2026).
+    if strong_only:
+        return ""
+    if {a.get("direction"), b.get("direction")} == {"reduction", "growth"} \
+            and is_cut(a.get("headline") or "") != is_cut(b.get("headline") or ""):
+        # "CX-70 Is Dead" (labelled a cut) and the newsroom's CX-90 page stay
+        # one story: no cut words in either (independent review).
+        return "direction"
+    ka, kb = kinds_of(a.get("headline")), kinds_of(b.get("headline"))
+    if ka and kb and not ka & kb:
+        # "reports $2bn profit" and "plans $2bn investment": a result and a
+        # plan are two events even with the same figure (third review).
+        return "kinds %s / %s" % (sorted(ka), sorted(kb))
+    ma, mb = big_amounts(ta), big_amounts(tb)
+    ca_, cb_ = currencies_of(ta), currencies_of(tb)
+    # Compared only in one currency, and 5% apart counts as the same figure
+    # ("A$2.1bn" and "A$2.07 billion").
+    if ma and mb and ca_ and ca_ == cb_ and not any(abs(x - y) <= 0.05 * max(x, y) for x in ma for y in mb):
+        return "amounts"
+    # Product codes ("SCI36LT", "DC-DC"): two headlines that both name some
+    # and share none are about different things.
+    ca, cb = product_codes(a.get("headline")), product_codes(b.get("headline"))
+    if ca and cb and not ca & cb:
+        return "products %s / %s" % (sorted(ca), sorted(cb))
+    return ""
+
+
+def product_codes(text: str) -> set[str]:
+    """Model and part codes ("CX-5", "SCI36LT", "DC-DC"): a digit or a hyphen.
+    A plain acronym (KEPCO, NRA, NHTSA) is an organisation, not a product."""
+    words = set(re.findall(r"\b[A-Z][A-Z0-9-]{1,11}\b", text or ""))
+    return {w for w in words if any(ch.isdigit() for ch in w) or "-" in w.strip("-")} - _ROLE_ACRONYMS
+
+
+_RESULT_WORDS = re.compile(r"\b(profits?|earnings|revenues?|results|net income|net loss|turnover|dividend)\b|"
+                           r"決算|純利益|営業利益|laba", re.IGNORECASE)
+_PLAN_WORDS = re.compile(r"\b(plans?|planned|invest\w*|targets?|aims?|budget|programme|program|capex|pledges?|"
+                         r"commits?|build\w*|acquir\w*|buys?|bid)\b|計画|投資|買収", re.IGNORECASE)
+
+
+def kinds_of(text: str) -> set[str]:
+    out = set()
+    if _RESULT_WORDS.search(text or ""):
+        out.add("result")
+    if _PLAN_WORDS.search(text or ""):
+        out.add("plan")
+    return out if len(out) == 1 else set()
+
+
+_CURRENCIES = [("USD", r"US\$|USD|US dollars?"), ("NZD", r"NZ\$|NZD"), ("AUD", r"(?<![A-Z])A\$|AUD"),
+               ("SGD", r"(?<![A-Z])S\$|SGD"), ("JPY", r"¥|円|\byen\b|\bJPY\b"),
+               ("MYR", r"\bRM\s?\d|\bringgit\b|\bMYR\b"), ("IDR", r"\bRp\.?\s?\d|\brupiah\b|\bIDR\b"),
+               ("EUR", r"€|\beuros?\b|\bEUR\b"),
+               ("USD", r"(?<![A-Z])\$")]
+
+
+def currencies_of(text: str) -> set[str]:
+    out, rest = set(), text or ""
+    for code, pat in _CURRENCIES:
+        if re.search(pat, rest, re.IGNORECASE if code in ("JPY", "MYR", "IDR", "EUR") else 0):
+            out.add(code)
+            rest = re.sub(pat, " ", rest)
+    return out
+
+
+# One release re-posted by another site, weeks later (v4: 28 Apr and 1 Jun).
+REPOST_MAX_DAYS = 45
+
+
+def collapse_certain(items: list[dict], log: list | None = None) -> list[dict]:
+    """The same evidence sentence (one press release on two sites, whatever
+    dates the sites give it) is one event without asking anyone. Everything
+    else goes through candidate_pairs and the model's confirmation."""
     n = len(items)
     parent = list(range(n))
 
@@ -1856,58 +2233,175 @@ def collapse_certain(items: list[dict]) -> list[dict]:
             parent[i] = parent[parent[i]]
             i = parent[i]
         return i
-    by_text: dict[str, int] = {}
-    amounts = [big_amounts(" ".join((it.get("headline") or "", it.get("evidence") or "", it.get("summary") or "")))
-               for it in items]
+    by_text: dict[str, list[int]] = {}
     for i, it in enumerate(items):
         key = norm_text(it.get("evidence") or "")
-        if len(key) >= 30:
-            if key in by_text:
-                parent[find(i)] = find(by_text[key])
-            else:
-                by_text[key] = i
-    people = [person_names(" ".join((it.get("headline") or "", it.get("evidence") or ""))) for it in items]
+        if len(key) < 30:
+            continue
+        # A shared boilerplate sentence ("today announced the following
+        # personnel changes") is not enough on its own: the dates must be close
+        # and nothing may set the two apart (independent review).
+        for j in by_text.get(key, []):
+            if _days_apart(items[i]["event_date"], items[j]["event_date"]) <= REPOST_MAX_DAYS \
+                    and not distinct(items[i], items[j]) and find(i) != find(j):
+                parent[find(i)] = find(j)
+                break
+        by_text.setdefault(key, []).append(i)
+    return _collapse(items, _clusters(len(items), find), log, "same evidence sentence")
+
+
+def _clusters(n: int, find) -> list[list[int]]:
+    out: dict[int, list[int]] = {}
     for i in range(n):
-        for j in range(i + 1, n):
-            gap = _days_apart(items[i]["event_date"], items[j]["event_date"])
-            close = gap <= 2
-            if gap <= 10 and amounts[i] & amounts[j]:
-                parent[find(j)] = find(i)
-            # Near-identical headlines on one topic within a week, with the
-            # same figures and acronyms (v4: one Mazda data breach, two outlets).
-            elif gap <= MERGE_MAX_DAYS and TOPIC_TO_GROUP.get(items[i].get("topic")) == \
-                    TOPIC_TO_GROUP.get(items[j].get("topic")) and similar(items[i]["headline"], items[j]["headline"]) >= 0.7 \
-                    and _key_tokens(items[i]["headline"]) == _key_tokens(items[j]["headline"]):
-                parent[find(j)] = find(i)
-            # The same named person in a leadership item within two days: one
-            # appointment or departure (v4 reading: "Antonia Watson to step
-            # down" on 11 June and "Antonia Watson exits" on 12 June).
-            elif close and people[i] & people[j] and TOPIC_TO_GROUP.get(items[i].get("topic")) == "leadership" \
-                    and TOPIC_TO_GROUP.get(items[j].get("topic")) == "leadership":
-                parent[find(j)] = find(i)
-    clusters: dict[int, list[int]] = {}
-    for i in range(n):
-        clusters.setdefault(find(i), []).append(i)
+        out.setdefault(find(i), []).append(i)
+    return list(out.values())
+
+
+def _collapse(items, clusters, log, why) -> list[dict]:
     out = []
-    for ids in clusters.values():
-        ids.sort(key=lambda i: (items[i].get("link_status", "ok") != "ok", items[i]["event_date"]))
+    for ids in clusters:
+        ids.sort(key=lambda i: (items[i].get("link_status", "ok") not in ("ok", ""), not items[i].get("evidence"),
+                                is_google_news(items[i]["url"]), items[i]["event_date"]))
         keep = dict(items[ids[0]])
         support = [items[j]["url"] for j in ids[1:]]
         support += [u for j in ids for u in (items[j].get("supporting_urls") or "").split(" | ") if u]
         keep["supporting_urls"] = " | ".join(dict.fromkeys(u for u in support if u and u != keep["url"]))
         out.append(keep)
+        for j in ids[1:]:
+            if log is not None:
+                log.append({**items[j], "title": items[j].get("headline", ""), "stage": "merge",
+                            "reason": "merged_into (%s; %s)" % (keep.get("headline", "")[:80], why)})
     return out
 
 
-def merge_events(gem: Gemini, items: list[dict]) -> list[dict]:
-    """One row per event; the other reports become supporting links.
+# A results period is covered by many reports within days (the release,
+# slides, a call transcript, outlets' write-ups); a deal, partner or plan keeps
+# its name and figure for weeks (Murata and Accenture: 28 Oct and 1 Dec).
+RESULTS_DAYS = 3
+# Groups up to this size have their unasked pairs put to the model.
+RECHECK_MAX = 12
+# A story is paired on a shared name with at most this many others (nearest dates).
+NAMED_PER_STORY = 5
+SAME_TOPIC_DAYS = 2
+NAMED_DAYS = 60
+_COMMON_WORDS = set("""about after again against also amid among announce announced announces annual been before being
+between business companies company could customer customers during each every first from further group have
+into last launch launches like more most much news next only other over plan plans report reports said says
+since some such than that their them then there these they this those three through under until very what
+when where which while will with within would year years 2025 2026 2027 2028 2030 japan japanese indonesia
+malaysia australia zealand global bank banking""".split())
 
-    In small batches: one call over 145 items came back unreadable and merged
-    nothing (Kansai Electric, test run of 1 Dec). First within each topic
-    group, where most duplicates sit; then across topics over date windows
-    (reports of one event are close in date). Groups found by either pass are
-    joined."""
-    items = collapse_certain(items)
+
+def _rare_words(items: list[dict], acc: dict | None) -> list[tuple[set, set]]:
+    """Per item: rare words (in at most four of the account's stories) and the
+    rare ones written as names (in at most eight). A shared rare name - a
+    partner, a project, a plant - is what ties two reports of one deal weeks
+    apart (Accenture is named in eight Murata stories, all one deal)."""
+    exclude = _company_words(acc)
+    per = []
+    for it in items:
+        text = " ".join((it.get("headline") or "", it.get("title") or ""))
+        words = {w for w in re.findall(r"[A-Za-z][A-Za-z0-9-]{3,}", text)}
+        # A name is capitalised in the middle of the story's own sentences too:
+        # title-case headlines ("Syariah", "Transaksi", "Cloud") are not names.
+        body = " ".join((it.get("evidence") or "", it.get("summary") or ""))
+        mid = {w.lower() for w in re.findall(r"(?<=[a-z0-9,;] )[A-Z][A-Za-z0-9-]{3,}", body)}
+        per.append(({w.lower() for w in words},
+                    {w.lower() for w in words if w[0].isupper() and len(w) >= 5 and w.lower() in mid}))
+    count: dict[str, int] = {}
+    for low, _ in per:
+        for w in low:
+            count[w] = count.get(w, 0) + 1
+    skip = exclude | _COMMON_WORDS
+    return [({w for w in low if count[w] <= 4 and w not in skip}, {w for w in names if count[w] <= 8 and w not in skip})
+            for low, names in per]
+
+
+def candidate_pairs(items: list[dict], acc: dict | None = None) -> list[tuple[int, int, int]]:
+    """Pairs that may be one event, put to the model, each with the most days
+    it may span: reports on one topic within two days; results within three;
+    the same large amount, or a shared rare name, within two months;
+    near-identical headlines or one person's move within a week."""
+    exclude = _company_words(acc)
+    amounts = [big_amounts(" ".join((it.get("headline") or "", it.get("evidence") or "", it.get("summary") or "")))
+               for it in items]
+    people = [person_names(" ".join((it.get("headline") or "", it.get("evidence") or "")), exclude) for it in items]
+    rare = _rare_words(items, acc)
+    pairs = []
+    for i in range(len(items)):
+        for j in range(i + 1, len(items)):
+            a, b = items[i], items[j]
+            gap = _days_apart(a["event_date"], b["event_date"])
+            if gap > NAMED_DAYS or distinct(a, b, acc):
+                continue
+            group_a, group_b = TOPIC_TO_GROUP.get(a.get("topic")), TOPIC_TO_GROUP.get(b.get("topic"))
+            results = a.get("topic") == b.get("topic") == "financial_performance"
+            if (results and gap <= RESULTS_DAYS) or (a.get("topic") == b.get("topic") and gap <= SAME_TOPIC_DAYS) \
+                    or (gap <= SAME_TOPIC_DAYS and similar(a["headline"], b["headline"]) >= 0.5):
+                pairs.append((i, j, MERGE_MAX_DAYS))
+            elif group_a == group_b and gap <= MERGE_MAX_DAYS and (
+                    (similar(a["headline"], b["headline"]) >= 0.7 and _key_tokens(a["headline"]) == _key_tokens(b["headline"]))
+                    or (people[i] & people[j] and group_a == "leadership")):
+                pairs.append((i, j, MERGE_MAX_DAYS))
+            elif not results and ((amounts[i] & amounts[j]) or rare[i][1] & rare[j][1]
+                                  or len(rare[i][0] & rare[j][0]) >= 2):
+                pairs.append((i, j, NAMED_DAYS))
+    # Each story is paired on a name with its nearest few only, so one common
+    # name cannot chain dozens of stories (independent review).
+    named = [p_ for p_ in pairs if p_[2] == NAMED_DAYS]
+    nearest: dict[int, set] = {}
+    for k in range(len(items)):
+        mine = sorted((p_ for p_ in named if k in p_[:2]),
+                      key=lambda p_: _days_apart(items[p_[0]]["event_date"], items[p_[1]]["event_date"]))
+        nearest[k] = set(mine[:NAMED_PER_STORY])
+    return [p_ for p_ in pairs if p_[2] != NAMED_DAYS or p_ in nearest[p_[0]] or p_ in nearest[p_[1]]]
+
+
+CONFIRM_PAIRS_SYSTEM = """You get pairs of news items about one company. For each pair, answer same_event: true only if both report the SAME occurrence (the same announcement, appointment, deal, partnership, plan, incident or results release), possibly in different words, languages, currencies or outlets, and possibly published days or weeks apart (a later article about the same deal or plan is the same event). Coverage of one results period - the release, slides, an earnings call, analysis, a CEO or CFO interview about those results, a quarter within the nine-month figures - is the SAME event. Answer false for two different occurrences: two appointments, two branches or sites, two partners or deals, two products, results and a separately announced plan, an announcement and its later completion or a later stage (announced vs completed, restart vs resuming commercial operation), monthly sales figures and quarterly results.
+Return JSON: {"pairs": [{"id": <id>, "same_event": true/false}]}"""
+
+
+def confirm_pairs(gem: "Gemini", items: list[dict], pairs: list[tuple[int, int]],
+                  answered: dict | None = None) -> list[tuple[int, int]]:
+    """The model confirms candidate pairs, ten at a time; a failed call
+    confirms nothing. Pairs the model answered (yes or no) go in answered."""
+    out = []
+    for start in range(0, len(pairs), 10):
+        part = pairs[start:start + 10]
+        res = gem.json(CONFIRM_PAIRS_SYSTEM + UNTRUSTED, "Pairs:\n" + items_json(
+            [{"id": n, "a": {"headline": items[i]["headline"], "date": items[i]["event_date"],
+                             "evidence": (items[i].get("evidence") or "")[:300],
+                             "summary": (items[i].get("summary") or "")[:300]},
+              "b": {"headline": items[j]["headline"], "date": items[j]["event_date"],
+                    "evidence": (items[j].get("evidence") or "")[:300],
+                    "summary": (items[j].get("summary") or "")[:300]}} for n, (i, j) in enumerate(part)]))
+        answers = (res or {}).get("pairs")
+        for v in answers if isinstance(answers, list) else []:
+            try:
+                n = int(v.get("id"))
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if not 0 <= n < len(part):
+                continue
+            verdict = as_bool(v.get("same_event"))
+            if verdict is not None and answered is not None:
+                answered[part[n]] = verdict
+            if verdict is True:
+                out.append(part[n])
+    return out
+
+
+def merge_events(gem: "Gemini", items: list[dict], acc: dict | None = None, log: list | None = None) -> list[dict]:
+    """One row per event; the other reports become supporting links, and every
+    merge is logged (dropped.csv, stage "merge").
+
+    First the certain case (the same evidence sentence). Then pairs that look
+    alike are confirmed by the model, and the model's own grouping runs in
+    small batches - within each topic group, then across topics over date
+    windows. Whatever the model says, two items are never joined when they
+    are more than a week apart or name different roles, places, people or
+    amounts (distinct)."""
+    items = collapse_certain(items, log)
     if len(items) < 2:
         return items
     parent = list(range(len(items)))
@@ -1918,6 +2412,31 @@ def merge_events(gem: Gemini, items: list[dict]) -> list[dict]:
             i = parent[i]
         return i
 
+    day = [datetime.fromisoformat(it["event_date"]).toordinal() for it in items]
+    span = {i: (day[i], day[i]) for i in range(len(items))}
+    members = {i: [i] for i in range(len(items))}
+
+    def join(x: int, y: int, days: int = MERGE_MAX_DAYS) -> None:
+        a, b = find(x), find(y)
+        if a == b:
+            return
+        lo, hi = min(span[a][0], span[b][0]), max(span[a][1], span[b][1])
+        if hi - lo > days:
+            return
+        # Every pair across the two clusters must be compatible, so a chain
+        # cannot bring two different events together.
+        if distinct(items[x], items[y], acc) \
+                or any(distinct(items[p], items[q], acc, strong_only=True) for p in members[a] for q in members[b]):
+            return
+        parent[b] = a
+        span[a] = (lo, hi)
+        members[a] = members[a] + members.pop(b)
+
+    # Every join is a pair the model confirmed (or, when the model could not
+    # be asked, a near-identical headline). The model's own grouping only
+    # proposes pairs: on v5 it joined two different Murata partnerships and
+    # missed five reports of one Mazda result (replay, 3 Dec 2026).
+    pairs = {(i, j): days for i, j, days in candidate_pairs(items, acc)}
     batches: list[list[int]] = []
     by_group: dict[str, list[int]] = {}
     for i, it in enumerate(items):
@@ -1927,59 +2446,60 @@ def merge_events(gem: Gemini, items: list[dict]) -> list[dict]:
         batches += [ids[k:k + 40] for k in range(0, len(ids), 30)]
     by_date = sorted(range(len(items)), key=lambda i: items[i]["event_date"])
     batches += [by_date[k:k + 40] for k in range(0, len(by_date), 30)]
-    # N2: whatever the model groups, one row never spans more than a week of
-    # event dates - two appointments months apart are two events.
-    day = [datetime.fromisoformat(it["event_date"]).toordinal() for it in items]
-    span = {i: (day[i], day[i]) for i in range(len(items))}
     for ids in batches:
-        for group in _same_event_groups(gem, items, ids):
-            for other in group[1:]:
-                a, b = find(group[0]), find(other)
-                if a == b:
-                    continue
-                lo, hi = min(span[a][0], span[b][0]), max(span[a][1], span[b][1])
-                if hi - lo > MERGE_MAX_DAYS:
-                    continue
-                parent[b] = a
-                span[a] = (lo, hi)
+        for group in _same_event_groups(gem, items, ids) or []:
+            for x in group:
+                for y in group:
+                    if x < y and (x, y) not in pairs and not distinct(items[x], items[y], acc) \
+                            and _days_apart(items[x]["event_date"], items[y]["event_date"]) <= MERGE_MAX_DAYS:
+                        pairs[(x, y)] = MERGE_MAX_DAYS
+    answered: dict = {}
+    yes = set(confirm_pairs(gem, items, list(pairs), answered))
+    for i, j in sorted(yes, key=lambda p: (pairs[p], _days_apart(items[p[0]]["event_date"], items[p[1]]["event_date"]))):
+        join(i, j, pairs[(i, j)])
+    for (i, j), days in pairs.items():
+        # The model could not be asked (cost cap, failed call): the same
+        # headline from two outlets on (almost) the same day is still one
+        # event - but never an opening and a closure (independent review).
+        a, b = items[i], items[j]
+        if (i, j) not in answered and _days_apart(a["event_date"], b["event_date"]) <= 2 \
+                and similar(a["headline"], b["headline"]) >= 0.95 and is_cut(a["headline"]) == is_cut(b["headline"]) \
+                and person_names(a["headline"]) == person_names(b["headline"]):
+            yes.add((i, j))
+            join(i, j, MERGE_MAX_DAYS)
 
-    joined: dict[int, list[int]] = {}
-    for i in range(len(items)):
-        joined.setdefault(find(i), []).append(i)
-    # A chain (A~B in one call, B~C in another) joins A and C, which no call
-    # compared. Anything larger than a pair is confirmed by one call that sees
-    # all of it; only the groups that call returns are kept (PR review).
+    # A chain (A~B, B~C) joins A and C, which no one compared. In a group of
+    # three or more, a story stays only where the model rejected none of the
+    # group and confirmed at least half of it. The pairs not yet asked are put to the model for
+    # groups of up to RECHECK_MAX stories; an unanswered pair (a failed call,
+    # the cost cap, a large chain) is not a "yes", so a failure gives more
+    # rows, never one row of different events (independent review: a 49-story
+    # CIMB Niaga chain needed 118 calls and, when they failed, became one row).
     clusters: list[list[int]] = []
-    for ids in joined.values():
+    for ids in _clusters(len(items), find):
         if len(ids) <= 2:
             clusters.append(ids)
             continue
-        confirmed, grouped = [], set()
-        # Groups that overlap would chain events again through a shared item:
-        # an item belongs to the first group that names it (PR review).
-        for g in _same_event_groups(gem, items, sorted(ids, key=lambda i: items[i]["event_date"])[:40]):
-            g = [i for i in g if i not in grouped]
-            if len(g) > 1:
-                confirmed.append(g)
-                grouped.update(g)
-        clusters += confirmed + [[i] for i in ids if i not in grouped]
-    merged_into: dict[int, int] = {}
-    for ids in clusters:
-        if len(ids) < 2:
-            continue
-        # Representative: a working publisher link with article evidence, then earliest.
-        rank = sorted(ids, key=lambda i: (items[i].get("link_status") != "ok", not items[i].get("evidence"),
-                                          is_google_news(items[i]["url"]), items[i]["event_date"]))
-        for other in rank[1:]:
-            merged_into[other] = rank[0]
-    out = []
-    for i, it in enumerate(items):
-        if i in merged_into:
-            continue
-        support = [items[j]["url"] for j, k in merged_into.items() if k == i]
-        support += [u for u in (it.get("supporting_urls") or "").split(" | ") if u]
-        out.append({**it, "supporting_urls": " | ".join(dict.fromkeys(u for u in support if u != it["url"]))})
-    return final_dedupe(out)
+        if len(ids) <= RECHECK_MAX:
+            missing = [(x, y) for x in ids for y in ids if x < y and (x, y) not in answered and (x, y) not in yes]
+            confirm_pairs(gem, items, missing, answered)
+        confirmed = yes | {q for q, v in answered.items() if v is True}
+        rejected = {q for q, v in answered.items() if v is False}
+
+        def fits(x, g):
+            # Rejected by none, confirmed with at least half: a chain of
+            # neighbour-only confirmations cannot grow past three stories.
+            keys = [(min(x, y), max(x, y)) for y in g]
+            return not any(k in rejected for k in keys) and 2 * sum(k in confirmed for k in keys) >= len(g)
+        groups: list[list[int]] = []
+        for x in sorted(ids, key=lambda k: (items[k]["event_date"], k)):
+            home = next((g for g in groups if fits(x, g)), None)
+            if home is None:
+                groups.append([x])
+            else:
+                home.append(x)
+        clusters += groups
+    return final_dedupe(_collapse(items, clusters, log, "same event"), log)
 
 
 def _days_apart(a: str, b: str) -> int:
@@ -1989,7 +2509,7 @@ def _days_apart(a: str, b: str) -> int:
         return 10 ** 6
 
 
-def final_dedupe(items: list[dict]) -> list[dict]:
+def final_dedupe(items: list[dict], log: list | None = None) -> list[dict]:
     """F2: the last word, after every source and last month's rows are merged.
     One row per link and per headline, whatever the model grouped; the later
     copy's links are kept as supporting links."""
@@ -2010,6 +2530,9 @@ def final_dedupe(items: list[dict]) -> list[dict]:
             for k in keys:
                 by_key[k] = it
             continue
+        if log is not None:
+            log.append({**it, "title": it.get("headline", ""), "stage": "merge",
+                        "reason": "merged_into (%s; same link or headline)" % (first.get("headline", "")[:80])})
         extra = [it["url"]] + [u for u in (it.get("supporting_urls") or "").split(" | ") if u]
         have = [u for u in (first.get("supporting_urls") or "").split(" | ") if u]
         first["supporting_urls"] = " | ".join(dict.fromkeys(
@@ -2030,8 +2553,7 @@ def to_row(acc: dict, it: dict) -> dict:
         "event_date": it["event_date"],
         # A cut, closure, cancellation or sale is not growth, whatever topic it
         # touches: the dashboard scores "expansion" and "hiring" as growth (#16).
-        "event_type": "restructuring" if it.get("direction") == "reduction" and topic != "financial_performance"
-        else TOPIC_EVENT_TYPE[topic],
+        "event_type": signal_type(topic, it.get("direction", ""), it.get("headline", "")),
         "signal_categories": topic,
         "matched_keywords": TOPIC_TO_GROUP[topic],
         # The date note is shown where the card shows text (#10): the dashboard
@@ -2046,6 +2568,8 @@ def to_row(acc: dict, it: dict) -> dict:
         "found_by": it.get("found_by", ""),
         "date_note": it.get("date_note", ""),
         "page_check": it.get("page_check", ""),
+        "direction": it.get("direction", ""),
+        "headline_source": it.get("headline_source", ""),
     }
 
 
@@ -2055,10 +2579,17 @@ def from_previous(r: dict) -> dict:
             "event_date": iso_date(r.get("event_date")),
             "publication_date": iso_date(r.get("publication_date")),
             "topic": topic if topic in PERIPHERAL_AREAS else "",
-            "evidence": clean(r.get("news_announcements")), "summary": clean(r.get("event_summary")),
+            "evidence": clean(r.get("news_announcements")),
+            # The date note is added again when the row is written.
+            "summary": clean(r.get("event_summary")).split(" [Date: ")[0],
+            # Kept, so a cut is still a cut next month (third review, High 3).
+            # Files written before the column existed: their type says so.
+            "direction": clean(r.get("direction")) or ("reduction" if clean(r.get("event_type")) == "restructuring"
+                                                       else ""),
             "publisher": clean(r.get("source_publisher")), "confidence": clean(r.get("relevance_confidence")),
             "supporting_urls": clean(r.get("supporting_urls")), "belongs_to": clean(r.get("belongs_to")),
             "link_status": clean(r.get("link_status")), "date_note": clean(r.get("date_note")),
+            "headline_source": clean(r.get("headline_source")),
             "found_by": "previous_run"}
 
 
@@ -2132,10 +2663,52 @@ def fetch_account(acc: dict, args, out_root: Path, exa_key: str) -> dict:
     kept, handoff = split_other_accounts(acc, kept, dropped)
     kept = keep_group_news_that_covers(acc, kept, dropped, names)
 
-    return {"acc": acc, "meter": meter, "gem": gem, "since": since, "dropped": dropped, "kept": kept,
-            "names": names, "started": started, "found_counts": found_counts, "after_dedupe": after_dedupe,
-            "after_triage": after_triage, "fallback_found": fallback_found, "shared_in": 0,
-            "handoff": handoff}
+    state = {"acc": acc, "meter": meter, "gem": gem, "since": since, "dropped": dropped, "kept": kept,
+             "names": names, "started": started, "found_counts": found_counts, "after_dedupe": after_dedupe,
+             "after_triage": after_triage, "fallback_found": fallback_found, "shared_in": 0,
+             "handoff": handoff}
+    save_fetched(out_root, state)
+    return state
+
+
+FETCHED = "fetched.json"
+_STATE_KEYS = ("since", "dropped", "kept", "names", "found_counts", "after_dedupe", "after_triage",
+               "fallback_found", "handoff")
+
+
+def save_fetched(out_root: Path, state: dict) -> None:
+    """What an account's fetch found and checked, kept so that a resumed run
+    builds on it instead of paying for it again (third review, High 2)."""
+    meter = state["meter"]
+    data = {k: state[k] for k in _STATE_KEYS}
+    data["spent_usd"] = round(meter.total_usd(), 4)
+    data["errors"] = list(meter.errors)
+    data["skipped_cap"] = meter.skipped_cap
+    data["capped"] = meter.capped
+    write_json(out_root / state["acc"]["account_slug"] / FETCHED, data)
+
+
+def load_fetched(acc: dict, args, out_root: Path) -> dict | None:
+    """A saved fetch worth reusing: it kept something, or it ran cleanly."""
+    path = out_root / acc["account_slug"] / FETCHED
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or (not data.get("kept") and (data.get("errors") or data.get("skipped_cap"))):
+        return None
+    meter = Meter()
+    meter.cap_usd = args.cap_usd
+    meter.persist(out_root / acc["account_slug"] / "spend.json")
+    meter.errors = list(data.get("errors") or [])
+    meter.skipped_cap = int(data.get("skipped_cap") or 0)
+    meter.capped = bool(data.get("capped"))
+    names = data.get("names") or {"english": acc.get("search_name", ""), "local": []}
+    acc = {**acc, "aliases": [names.get("english", ""), *(names.get("local") or []), acc.get("search_name", "")]}
+    state = {k: data.get(k) for k in _STATE_KEYS}
+    state.update(acc=acc, meter=meter, gem=Gemini(meter), started=time.time(), shared_in=0)
+    print("  %s: reusing what this run already fetched" % acc["account_slug"], flush=True)
+    return state
 
 
 # What one article says does not change with the account it is filed under
@@ -2229,7 +2802,7 @@ def settle_handoff(state: dict, already_has=None) -> None:
 
 
 COUNTRY_WORDS = {
-    "AU": ["australia", "australian"], "NZ": ["new zealand", "nz", "aotearoa"], "SG": ["singapore"],
+    "AU": ["australia", "australian"], "NZ": ["new zealand", "nz", "aotearoa", "kiwi", "kiwis"], "SG": ["singapore"],
     "MY": ["malaysia", "malaysian"], "ID": ["indonesia", "indonesian"], "JP": ["japan", "japanese"],
     "KR": ["korea", "korean"], "TH": ["thailand", "thai"], "VN": ["vietnam", "viet nam", "vietnamese"],
     "PH": ["philippines", "philippine"], "IN": ["india", "indian"],
@@ -2249,6 +2822,24 @@ def _acronym(name: str) -> str:
     return "".join(w[0] for w in words)
 
 
+# Reviewed names for the subsidiaries among the 220 accounts (third review,
+# High 4): their own names only - never the parent's short name ("IAG",
+# "UOB", "ANZ", "Westpac", "CIMB", "Jabil") or an ordinary word ("federal").
+# Matched as whole words or phrases, case-insensitive.
+SUBSIDIARY_ALIASES = {
+    "ANZ_HOLDINGS_NEW_ZEALAND_LIMITED": ["anz nz", "anz new zealand", "anz bank new zealand", "anz bank nz",
+                                         "anz investments"],
+    "IAG_NZ_HOLDINGS_LIMITED": ["iag nz", "iag new zealand", "ami insurance", "state insurance", "nzi", "lumley"],
+    "UNITED_OVERSEAS_BANK_MALAYSIA_BHD": ["uob malaysia", "united overseas bank (malaysia)",
+                                          "united overseas bank malaysia"],
+    "WESTPAC_BANKING_CORPORATION_NZ": ["westpac nz", "westpac new zealand"],
+    "PT_BANK_CIMB_NIAGA_TBK": ["cimb niaga", "bank cimb niaga", "bnga", "cimb niaga syariah"],
+    "FEDERAL_INTERNATIONAL_FINANCE_PT": ["fifgroup", "fif group", "federal international finance", "fifastra",
+                                         "spektra", "danastra", "amitra"],
+    "JABIL_CIRCUIT_SDN_BHD": ["jabil malaysia", "jabil penang", "jabil kulim", "jabil circuit sdn"],
+}
+
+
 def subsidiary_signs(acc: dict, names: dict | None) -> tuple[list[str], list[str]]:
     """(words or names that point to this subsidiary, parent names to blank
     out first). Its own aliases - the short and local names its own search
@@ -2257,17 +2848,28 @@ def subsidiary_signs(acc: dict, names: dict | None) -> tuple[list[str], list[str
     parent's; and its country, only when the parent is in another country
     (Astra and FIF are both Indonesian: "Indonesia" names neither) (#11)."""
     parents = [(n, c) for n, role, c in acc.get("group_members") or [] if role.startswith("Parent")]
+    other_country = all(c and c != acc.get("country") for _, c in parents)
+    reviewed = SUBSIDIARY_ALIASES.get(acc.get("account_slug", ""))
+    if reviewed is not None:
+        signs = set(reviewed)
+        if other_country:
+            signs |= set(COUNTRY_WORDS.get(acc.get("country", ""), []))
+        return sorted(signs), [n for n, _ in parents]
+    # A subsidiary not in the reviewed list: multi-word names only, never
+    # the parent's short name with or without its "group"/"bank" words.
     parent_text = " ".join(n.lower() for n, _ in parents)
-    parent_acronyms = {_acronym(n) for n, _ in parents}
+    parent_acronyms = {_acronym(n) for n, _ in parents} | {
+        "".join(w[0] for w in re.findall(r"[a-z]+", n.lower()) if w not in {"the", "of", "and", "limited", "ltd",
+                                                                             "pte", "bhd", "tbk", "pt"})
+        for n, _ in parents}
     signs = set()
     for alias in [(names or {}).get("english", ""), *((names or {}).get("local") or [])]:
         a = " ".join(alias.lower().split())
-        if a and a not in parent_text and a.replace(" ", "") not in parent_acronyms:
+        # Multi-word names, or a short all-capitals name ("ASB") that is not
+        # the parent's own short name ("IAG", "UOB").
+        acronym = alias.strip().isupper() and 2 <= len(alias.strip()) <= 5
+        if a and (" " in a or acronym) and a not in parent_text and a.replace(" ", "") not in parent_acronyms:
             signs.add(a)
-    own_words = _words(acc["display_name"]) - set().union(*(_words(n) for n, _ in parents)) if parents \
-        else _words(acc["display_name"])
-    signs |= own_words
-    other_country = all(c and c != acc.get("country") for _, c in parents)
     if other_country:
         signs |= set(COUNTRY_WORDS.get(acc.get("country", ""), []))
     return sorted(signs), [n for n, _ in parents]
@@ -2287,6 +2889,11 @@ def keep_group_news_that_covers(acc: dict, kept: list[dict], dropped: list[dict]
     if (acc.get("parent_child_role") or "") != "Child":
         return kept
     signs, parents = subsidiary_signs(acc, names)
+    # A site of the subsidiary's own country counts as naming it when the
+    # parent is elsewhere: local press about "ANZ opening a branch in
+    # Hamilton" rarely says "New Zealand" (kept on purpose; it means a New
+    # Zealand site's story about IAG's Australian parent can still land on
+    # IAG New Zealand - said in the PR).
     tld = "." + (acc.get("country") or "").lower()
     by_site = len(tld) == 3 and all(c and c != acc.get("country")
                                     for _n, role, c in acc.get("group_members") or [] if role.startswith("Parent"))
@@ -2295,7 +2902,11 @@ def keep_group_news_that_covers(acc: dict, kept: list[dict], dropped: list[dict]
         if by_site and host(it.get("url", "")).endswith(tld):
             out.append(it)
             continue
-        text = " ".join((it.get("text") or "", it.get("evidence") or "", it.get("headline") or "",
+        # The article's own reading - its headline, evidence and summary - not
+        # the whole page: site menus and sidebars name "New Zealand" on any
+        # page, which put ANZ Group's results and its Australian Worldline
+        # buyout on ANZ New Zealand (v5 reading, 3 Dec 2026).
+        text = " ".join((it.get("evidence") or "", it.get("headline") or "", it.get("title") or "",
                          it.get("summary") or "")).lower()
         for name in parents:
             text = text.replace(name.lower(), " ")
@@ -2380,7 +2991,7 @@ def finish_account(state: dict, args, out_root: Path) -> dict:
                 previous.append(p)
             else:
                 ignored_previous += 1
-    combined = merge_events(gem, kept + previous)
+    combined = merge_events(gem, kept + previous, acc, dropped)
     combined.sort(key=lambda it: it["event_date"], reverse=True)
     rows = [to_row(acc, it) for it in combined]
     for r in rows:
@@ -2450,7 +3061,18 @@ def finished_report(path: Path) -> dict | None:
         return None
     if not isinstance(rep_, dict) or str(rep_.get("error_samples", "")).startswith("FAILED"):
         return None
-    if int(rep_.get("rows_written") or 0) == 0 and int(rep_.get("errors") or 0) > 0:
+    # Decided on this month's own results, not on rows_written, which
+    # includes last month's rows (third review, High 2: 30 old rows, 0 new
+    # and 5 errors counted as done). Nothing new is "finished" only when
+    # nothing went wrong and nothing was skipped for the cap.
+    new = int(rep_.get("kept_new") or 0)
+    trouble = int(rep_.get("errors") or 0) > 0 or int(rep_.get("searches_skipped_at_cap") or 0) > 0 \
+        or rep_.get("capped") == "yes" or rep_.get("searching_stopped_early") == "yes"
+    if new == 0 and trouble:
+        return None
+    if int(rep_.get("errors") or 0) > 0:
+        # Something failed: not finished, whatever was kept. The rerun reuses
+        # the paid search results (fetched.json), so it does not pay twice.
         return None
     return rep_
 
@@ -2561,7 +3183,8 @@ def main() -> None:
                 counter[0] += 1
                 print("[%d/%d] %s (%s)" % (counter[0], len(accounts), acc["display_name"], acc["country"]), flush=True)
             try:
-                states.append(fetch_account(acc, args, out_root, exa_key))
+                reused = load_fetched(acc, args, out_root) if args.resume else None
+                states.append(reused or fetch_account(acc, args, out_root, exa_key))
             except Exception as exc:  # noqa: BLE001 - one account must not stop the month's run
                 unit_reports.append(failed_report(acc, exc))
         if len(states) > 1:

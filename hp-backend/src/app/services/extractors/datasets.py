@@ -56,7 +56,12 @@ def source_fields_only(dataset_key: str, record: dict) -> dict:
     datasets are returned as they are)."""
     if dataset_key != "google_news" or not isinstance(record, dict):
         return record
-    return {k: record[k] for k in GOOGLE_NEWS_SOURCE_FIELDS if k in record}
+    fields = GOOGLE_NEWS_SOURCE_FIELDS
+    # A headline the refresh had the model write (the article's own title could
+    # not be used) is not article text either.
+    if str(record.get("headline_source") or "").strip().lower() == "model":
+        fields = tuple(f for f in fields if f != "event_headline")
+    return {k: record[k] for k in fields if k in record}
 
 
 def find_file_path(rel_path: str) -> str | None:

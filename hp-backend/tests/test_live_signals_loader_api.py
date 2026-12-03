@@ -163,7 +163,7 @@ def setup_run(tmp_path, rows_by_slug, run="run_202612"):
 def args(run_dir, tmp_path, **kw):
     base = {"run_dir": str(run_dir), "state_dir": "", "accounts": None,
             "accounts_file": str(tmp_path / "accounts.csv"), "allow_name_fallback": False, "dry_run": False,
-            "force": False, "no_refresh": False, "wait": 0}
+            "force": False, "no_refresh": False, "wait": 0, "load_after_rollback": False}
     return argparse.Namespace(**{**base, **kw})
 
 
@@ -321,10 +321,10 @@ def test_an_error_after_a_landed_upload_keeps_the_true_backup(platform, tmp_path
     assert load.cmd_load(args(run_dir, tmp_path, accounts=["A"]), api) == 2
     entry = json.loads((run_dir / "load_manifest.json").read_text())[0]
     assert entry["result"] == "uploading" and "500" in entry["error"]
-    # A rollback now refuses (the upload state is unknown) instead of skipping.
-    assert load.cmd_rollback(args(run_dir, tmp_path), api) == 2
+    # The rollback finds the landed upload and puts the original back (it no
+    # longer leaves the account stuck between "run the load first" and
+    # "check by hand" - third review).
     monkeypatch.setattr(load, "active_news_files", real)
-    assert load.cmd_load(args(run_dir, tmp_path, accounts=["A"]), api) == 0
     assert load.cmd_rollback(args(run_dir, tmp_path), api) == 0
     assert [f["row_count"] for f in active(api, ids["A"])] == [40]
 
@@ -364,3 +364,187 @@ def test_a_refused_reload_keeps_the_loaded_accounts_rollbackable(platform, tmp_p
     assert {e["result"] for e in entries} == {"loaded"} and all("refused" in e["error"] for e in entries)
     assert load.cmd_rollback(args(run_dir, tmp_path), api) == 0
     assert [f["row_count"] for f in active(api, ids["A"])] == [40]
+
+
+
+# --- third review: loader Mediums ---------------------------------------------------
+
+def test_a_failed_reload_is_not_taken_for_loaded(platform, tmp_path, monkeypatch):
+    api, _db, ids = platform
+    live_upload(api, ids["A"], 40)
+    run_dir = setup_run(tmp_path, {"A": 30})
+    assert load.cmd_load(args(run_dir, tmp_path, accounts=["A"]), api) == 0
+    (run_dir / "A" / "google_news.csv").write_bytes(news_csv(33, "refetched"))
+
+    real = load.upload
+
+    def broken(*_a, **_kw):
+        raise load.ApiError("upload failed: HTTP 500")
+    monkeypatch.setattr(load, "upload", broken)
+    assert load.cmd_load(args(run_dir, tmp_path, accounts=["A"]), api) == 2
+    monkeypatch.setattr(load, "upload", real)
+    # The next run reloads (it does not say "already loaded" with the old file live).
+    assert load.cmd_load(args(run_dir, tmp_path, accounts=["A"]), api) == 0
+    assert [f["row_count"] for f in active(api, ids["A"])] == [33]
+    entry = json.loads((run_dir / "load_manifest.json").read_text())[0]
+    assert "error" not in entry                       # the old error does not outlive a good rerun
+
+
+def test_a_reload_never_replaces_someone_elses_file(platform, tmp_path):
+    api, _db, ids = platform
+    live_upload(api, ids["A"], 40)
+    run_dir = setup_run(tmp_path, {"A": 30})
+    assert load.cmd_load(args(run_dir, tmp_path, accounts=["A"]), api) == 0
+    live_upload(api, ids["A"], 12, "admin")            # an admin adds a file
+    (run_dir / "A" / "google_news.csv").write_bytes(news_csv(33, "refetched"))
+    assert load.cmd_load(args(run_dir, tmp_path, accounts=["A"]), api) == 2
+    assert sorted(f["row_count"] for f in active(api, ids["A"])) == [12, 30]
+
+
+def test_a_rolled_back_run_is_not_loaded_again_by_accident(platform, tmp_path):
+    api, _db, ids = platform
+    live_upload(api, ids["A"], 40)
+    run_dir = setup_run(tmp_path, {"A": 30})
+    assert load.cmd_load(args(run_dir, tmp_path, accounts=["A"]), api) == 0
+    assert load.cmd_rollback(args(run_dir, tmp_path), api) == 0
+    assert load.cmd_load(args(run_dir, tmp_path, accounts=["A"]), api) == 2
+    assert [f["row_count"] for f in active(api, ids["A"])] == [40]
+    assert load.cmd_load(args(run_dir, tmp_path, accounts=["A"], load_after_rollback=True), api) == 0
+    assert [f["row_count"] for f in active(api, ids["A"])] == [30]
+
+
+def test_an_upload_lost_while_the_backend_retired_the_old_file_is_finished(platform, tmp_path):
+    # The backend stopped between marking the old file replaced and storing the
+    # new one: no live file at all. The rerun uploads again from the backup state.
+    api, db, ids = platform
+    old = live_upload(api, ids["A"], 40)
+    run_dir = setup_run(tmp_path, {"A": 30})
+    api.crash_after_upload = True
+    with pytest.raises(Crash):
+        load.cmd_load(args(run_dir, tmp_path, accounts=["A"]), api)
+    # Simulate that the new row never got stored: only the old file, now replaced.
+    new_rows = list(db["account_data_files"].find({"account_id": ids["A"], "status": "active"}))
+    for d in new_rows:
+        db["account_data_files"].update_one({"_id": d["_id"]}, {"$set": {"status": "deleted"}})
+    assert active(api, ids["A"]) == []
+    assert load.cmd_load(args(run_dir, tmp_path, accounts=["A"]), api) == 0
+    assert [f["row_count"] for f in active(api, ids["A"])] == [30]
+    entry = json.loads((run_dir / "load_manifest.json").read_text())[0]
+    assert (run_dir / entry["backups"][0]).read_bytes() == news_csv(40, "old") and old["id"]
+
+
+def test_a_rollback_of_an_upload_that_never_landed_has_nothing_to_do(platform, tmp_path, monkeypatch):
+    api, _db, ids = platform
+    live_upload(api, ids["A"], 40)
+    run_dir = setup_run(tmp_path, {"A": 30})
+
+    def crash(*_a, **_kw):
+        raise Crash()
+    monkeypatch.setattr(load, "upload", crash)
+    with pytest.raises(Crash):
+        load.cmd_load(args(run_dir, tmp_path, accounts=["A"]), api)
+    assert load.cmd_rollback(args(run_dir, tmp_path), api) == 0
+    assert [f["row_count"] for f in active(api, ids["A"])] == [40]
+
+
+def test_a_long_outage_stops_the_load(platform, tmp_path, monkeypatch):
+    api, _db, ids = platform
+    for s_ in "ABCDE":
+        live_upload(api, ids[s_], 40)
+    run_dir = setup_run(tmp_path, dict.fromkeys("ABCDE", 30))
+    calls = []
+
+    def down(*_a, **_kw):
+        calls.append(1)
+        raise load.ApiError("POST /accounts/x/data: the platform could not be reached")
+    monkeypatch.setattr(load, "upload", down)
+    assert load.cmd_load(args(run_dir, tmp_path), api) == 2
+    assert len(calls) == load.UNREACHABLE_LIMIT
+    results = [m["result"] for m in json.loads((run_dir / "load_manifest.json").read_text())]
+    assert sum("not attempted" in str(r) for r in results) == 5 - load.UNREACHABLE_LIMIT
+
+
+def test_sections_that_cannot_run_are_not_a_success():
+    run = {"planned": [{"account_name": "ANZ", "cannot_run": ["objection"]}, {"account_name": "B", "cannot_run": []}]}
+    assert load.cannot_run(run) == ["ANZ:objection"]
+
+
+def test_after_rolling_back_an_upload_that_never_landed_the_load_does_not_upload_it(platform, tmp_path, monkeypatch):
+    api, _db, ids = platform
+    live_upload(api, ids["A"], 40)
+    run_dir = setup_run(tmp_path, {"A": 30})
+    real = load.upload
+
+    def crash(*_a, **_kw):
+        raise Crash()
+    monkeypatch.setattr(load, "upload", crash)
+    with pytest.raises(Crash):
+        load.cmd_load(args(run_dir, tmp_path, accounts=["A"]), api)
+    monkeypatch.setattr(load, "upload", real)
+    assert load.cmd_rollback(args(run_dir, tmp_path), api) == 0
+    assert load.cmd_load(args(run_dir, tmp_path, accounts=["A"]), api) == 2
+    assert [f["row_count"] for f in active(api, ids["A"])] == [40]
+
+
+def test_an_outage_while_planning_stops_the_load(platform, tmp_path, monkeypatch):
+    api, _db, ids = platform
+    for s_ in "ABCDE":
+        live_upload(api, ids[s_], 40)
+    run_dir = setup_run(tmp_path, dict.fromkeys("ABCDE", 30))
+    calls = []
+
+    def down(*_a, **_kw):
+        calls.append(1)
+        raise load.ApiError("GET /accounts/x/data: the platform could not be reached")
+    monkeypatch.setattr(load, "active_news_files", down)
+    assert load.cmd_load(args(run_dir, tmp_path), api) == 2
+    assert len(calls) == load.UNREACHABLE_LIMIT
+
+
+def test_rolling_back_an_upload_lost_half_way_puts_the_backup_back(platform, tmp_path, monkeypatch):
+    api, db, ids = platform
+    live_upload(api, ids["A"], 40)
+    run_dir = setup_run(tmp_path, {"A": 30})
+    real = load.upload
+
+    def lost(*_a, **_kw):
+        # The backend retired the old file, then died before storing ours.
+        for d in list(db["account_data_files"].find({"account_id": ids["A"], "status": "active"})):
+            db["account_data_files"].update_one({"_id": d["_id"]}, {"$set": {"status": "deleted"}})
+        raise Crash()
+    monkeypatch.setattr(load, "upload", lost)
+    with pytest.raises(Crash):
+        load.cmd_load(args(run_dir, tmp_path, accounts=["A"]), api)
+    monkeypatch.setattr(load, "upload", real)
+    assert active(api, ids["A"]) == []
+    assert load.cmd_rollback(args(run_dir, tmp_path), api) == 0
+    assert [f["row_count"] for f in active(api, ids["A"])] == [40]
+
+
+def test_an_interrupted_restore_of_two_backups_is_finished_on_the_rerun(platform, tmp_path, monkeypatch):
+    api, db, ids = platform
+    live_upload(api, ids["A"], 40)
+    live_upload(api, ids["A"], 12, "second")
+    run_dir = setup_run(tmp_path, {"A": 30})
+    real = load.upload
+
+    def lost(*_a, **_kw):
+        for d in list(db["account_data_files"].find({"account_id": ids["A"], "status": "active"})):
+            db["account_data_files"].update_one({"_id": d["_id"]}, {"$set": {"status": "deleted"}})
+        raise Crash()
+    monkeypatch.setattr(load, "upload", lost)
+    with pytest.raises(Crash):
+        load.cmd_load(args(run_dir, tmp_path, accounts=["A"], force=True), api)
+    calls = []
+
+    def first_then_crash(*a, **kw):
+        calls.append(1)
+        if len(calls) == 2:
+            raise Crash()
+        return real(*a, **kw)
+    monkeypatch.setattr(load, "upload", first_then_crash)
+    with pytest.raises(Crash):
+        load.cmd_rollback(args(run_dir, tmp_path), api)
+    monkeypatch.setattr(load, "upload", real)
+    assert load.cmd_rollback(args(run_dir, tmp_path), api) == 0
+    assert sorted(f["row_count"] for f in active(api, ids["A"])) == [12, 40]

@@ -36,6 +36,8 @@
 #     LIVE_SIGNALS_ACCOUNTS_FILE                          the 220-account list (host path)
 #     LIVE_SIGNALS_REPORT_TO, SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_FROM
 #     LIVE_SIGNALS_WEBHOOK_URL                            instead of SMTP, if preferred
+#     LIVE_SIGNALS_LOAD_ARGS                              extra load arguments, e.g. --force
+#     LIVE_SIGNALS_ACCEPT_FAILED=1                        close the month with accounts still failing
 
 set -euo pipefail
 umask 077   # run files hold client news and backups: the deploy user's only
@@ -62,7 +64,7 @@ set -a; source "$ENV_FILE"; set +a
 # user (not root), so the run files stay readable only by it. The scripts and
 # the runs folder are mounted in; the account list is mounted read-only.
 in_backend() {
-    "${COMPOSE[@]}" run --rm --no-deps -T --user "$(id -u):$(id -g)" \
+    "${COMPOSE[@]}" run --rm --no-deps -T --user "$(id -u):$(id -g)" --label hp-live-signals=1 \
         -v "$REPO/scripts/live_signals:/opt/live_signals:ro" \
         -v "$RUNS:/runs" \
         -v "$LIVE_SIGNALS_ACCOUNTS_FILE:/config/accounts.csv:ro" \
@@ -116,7 +118,7 @@ fi
 
 log "fetch -> $NAME"
 status=0
-in_backend /opt/live_signals/fetch_news.py --all --out "/runs/$NAME" "${RESUME[@]}" || status=$?
+in_backend /opt/live_signals/fetch_news.py --all --out "/runs/$NAME" ${RESUME[@]+"${RESUME[@]}"} || status=$?
 # 2 = some accounts failed; the others are still loaded. Anything else = the run itself broke.
 if [[ $status -ne 0 && $status -ne 2 ]]; then
     log "fetch broke (exit $status); nothing loaded"
@@ -131,11 +133,18 @@ if [[ -n "$DRY" ]]; then
     in_backend /opt/live_signals/report.py "/runs/$NAME" --send --dry-run --load-exit "$load_status" || status=2
 else
     log "load and refresh"
-    in_backend /opt/live_signals/load_news.py load "/runs/$NAME" --wait 240 || load_status=$?
+    # LIVE_SIGNALS_LOAD_ARGS, e.g. "--force" after checking a refused load by hand.
+    # shellcheck disable=SC2086
+    in_backend /opt/live_signals/load_news.py load "/runs/$NAME" --wait 240 ${LIVE_SIGNALS_LOAD_ARGS:-} || load_status=$?
     in_backend /opt/live_signals/report.py "/runs/$NAME" --send --load-exit "$load_status" || status=2
     # Finished only when everything loaded; otherwise running this again this
     # month retries just what failed (finished accounts are kept, loaded ones skipped).
-    [[ $load_status -ne 0 ]] || touch "$RUNS/$NAME/.complete"
+    # LIVE_SIGNALS_ACCEPT_FAILED=1: the accounts still failing were checked by
+    # hand and the month is closed anyway (one account that keeps failing must
+    # not keep the month open for ever).
+    if [[ $load_status -eq 0 || ( $load_status -eq 2 && -n "${LIVE_SIGNALS_ACCEPT_FAILED:-}" ) ]]; then
+        touch "$RUNS/$NAME/.complete"
+    fi
 fi
 [[ $load_status -eq 0 ]] || status=2
 log "done: $NAME (exit $status)"

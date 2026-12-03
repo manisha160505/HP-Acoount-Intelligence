@@ -79,7 +79,24 @@ def load_problems(run_dir: Path, dry_run: bool, load_exit: int | None) -> list[s
         status = str(refresh.get("status") or "not started").upper()
         if status not in ("SUCCEEDED", "NOTHING_TO_DO"):
             problems.append("dashboard refresh %s" % status)
+        cannot = refresh.get("cannot_run_sections") or []
+        if cannot:
+            problems.append("%d dashboard section(s) could not run: %s" % (len(cannot), ", ".join(cannot[:8])))
     return problems
+
+
+def refresh_usage_line(refresh: dict, dry_run: bool) -> str:
+    """What the dashboard refresh used (third review: its cost was not in
+    the report). Model calls and tokens as the platform counts them; for a
+    dry run, how many sections the refresh would run."""
+    if dry_run:
+        totals = refresh.get("totals") or {}
+        runs = sum(len(a.get("run") or []) for a in refresh.get("planned") or []) or totals.get("run")
+        return "Dashboard refresh (preview): %s section(s) would run" % (runs if runs is not None else "?")
+    usage = refresh.get("usage") or {}
+    if not usage:
+        return "Dashboard refresh usage: not reported yet"
+    return "Dashboard refresh usage: %s model calls, %s tokens" % (usage.get("model_calls", 0), usage.get("tokens", 0))
 
 
 def internal_report(run_dir: Path, dry_run: bool = False, load_exit: int | None = None) -> tuple[str, bool]:
@@ -92,10 +109,14 @@ def internal_report(run_dir: Path, dry_run: bool = False, load_exit: int | None 
     lines = [
         "Live Signals monthly refresh - %s" % run_dir.name,
         "",
+        "Searching stopped early (60%% of the cap): %d accounts; searches skipped at the cap: %d" % (
+            sum(1 for r in report if r.get("searching_stopped_early") == "yes"),
+            sum(int(r.get("searches_skipped_at_cap") or 0) for r in report)),
         "Accounts: %d   failed: %d   capped: %d   news rows: %d   measured cost: USD %.2f" % (
             len(report), len(failed), sum(1 for r in report if r.get("capped") == "yes"),
             sum(int(r.get("rows_written") or 0) for r in report), total),
         "Dashboard refresh: %s" % (refresh.get("status") or ("previewed" if dry_run and refresh else "not started")),
+        refresh_usage_line(refresh, dry_run),
         "",
     ]
     if dry_run:
