@@ -204,7 +204,7 @@ def _accounts_file(tmp_path):
     return accounts
 
 
-def _run_month(tmp_path, monkeypatch, out, parent, child, extra=(), cost_per_search=0.0):
+def _run_month(tmp_path, monkeypatch, out, parent, child, extra=(), cost_per_search=0.0, ok_codes=(0, None)):
     pages = {fetch.norm_url(a["url"]): a["text"] for a in parent + child}
 
     def search(self, name, query, **_kw):
@@ -223,7 +223,8 @@ def _run_month(tmp_path, monkeypatch, out, parent, child, extra=(), cost_per_sea
     monkeypatch.setattr(fetch, "Gemini", FakeGemini)
     from app.config.settings import settings
     monkeypatch.setattr(settings, "EXA_API_KEY", "test")
-    monkeypatch.setattr(sys, "argv", ["fetch_news.py", "--all", "--accounts-file", str(_accounts_file(tmp_path)),
+    pick = [] if "--accounts" in extra else ["--all"]
+    monkeypatch.setattr(sys, "argv", ["fetch_news.py", *pick, "--accounts-file", str(_accounts_file(tmp_path)),
                                       "--out", str(out), "--skip-fallback", "--workers", "2", *extra])
     errors = []
 
@@ -236,7 +237,7 @@ def _run_month(tmp_path, monkeypatch, out, parent, child, extra=(), cost_per_sea
     t.start()
     t.join(timeout=120)
     assert not t.is_alive(), "the pipeline did not finish"
-    assert not errors or (isinstance(errors[0], SystemExit) and errors[0].code in (0, None)), errors
+    assert not errors or (isinstance(errors[0], SystemExit) and errors[0].code in ok_codes), errors
     reports = {r["account_slug"]: r for r in json.loads((out / "run_report.json").read_text(encoding="utf-8"))}
 
     def rows(slug):
@@ -280,3 +281,58 @@ def test_a_run_that_reaches_the_cost_cap_finishes_and_keeps_what_it_checked(tmp_
     assert kept and all(r["page_check"] == "evidence on page" for r in kept)
     # Nothing new is not "finished"; found and checked rows are.
     assert fetch.finished_report(out / "ANZ_GROUP" / "report.json") is not None
+
+
+def test_resuming_only_the_subsidiary_keeps_what_the_parent_handed_over(tmp_path, monkeypatch):
+    # Month run once; the child's result is then thrown away (as if it failed)
+    # and the run resumed: the parent is finished and does not run again, yet
+    # the NZ appointment it handed over must still reach ANZ NZ.
+    out = tmp_path / "run"
+    _reports, rows = _run_month(tmp_path, monkeypatch, out, PARENT, CHILD)
+    nz_before = {r["event_url"] for r in rows("ANZ_NZ")}
+    handed = [u for u in nz_before if any(u == a["url"] for a in PARENT)]
+    assert handed, "the fixture must hand something from the parent to NZ"
+    (out / "ANZ_NZ" / "report.json").unlink()
+    _reports, rows = _run_month(tmp_path, monkeypatch, out, PARENT, CHILD, extra=("--resume",))
+    nz_after = {r["event_url"] for r in rows("ANZ_NZ")}
+    assert set(handed) <= nz_after
+
+
+
+def test_a_row_given_back_to_the_parent_is_not_recovered_onto_the_child(tmp_path, monkeypatch):
+    # Run 1: ANZ NZ fails to finish, so what the parent handed it goes back to
+    # the parent. On resume the child must not get it as well.
+    out = tmp_path / "run"
+    real = fetch.finish_account
+
+    def nz_fails(state, args, out_root):
+        if state["acc"]["account_slug"] == "ANZ_NZ":
+            raise RuntimeError("disk full")
+        return real(state, args, out_root)
+    monkeypatch.setattr(fetch, "finish_account", nz_fails)
+    _reports, rows = _run_month(tmp_path, monkeypatch, out, PARENT, CHILD, ok_codes=(2,))
+    parent_urls = {r["event_url"] for r in rows("ANZ_GROUP")}
+    monkeypatch.setattr(fetch, "finish_account", real)
+    _reports, rows = _run_month(tmp_path, monkeypatch, out, PARENT, CHILD, extra=("--resume",))
+    both = parent_urls & {r["event_url"] for r in rows("ANZ_NZ")}
+    assert not both, both
+
+
+def test_a_resume_of_only_the_child_recovers_its_handed_rows(tmp_path, monkeypatch):
+    out = tmp_path / "run"
+    _reports, rows = _run_month(tmp_path, monkeypatch, out, PARENT, CHILD)
+    handed = {r["event_url"] for r in rows("ANZ_NZ")} & {a["url"] for a in PARENT}
+    assert handed
+    (out / "ANZ_NZ" / "report.json").unlink()
+    _reports, rows = _run_month(tmp_path, monkeypatch, out, PARENT, CHILD, extra=("--resume", "--accounts", "ANZ_NZ"))
+    assert handed <= {r["event_url"] for r in rows("ANZ_NZ")}
+
+
+def test_a_damaged_saved_fetch_does_not_stop_the_resume(tmp_path, monkeypatch):
+    out = tmp_path / "run"
+    _run_month(tmp_path, monkeypatch, out, PARENT, CHILD)
+    for damaged in ("[]", '{"handoff": ["x"]}'):
+        (out / "ANZ_NZ" / "report.json").unlink()
+        (out / "ANZ_GROUP" / fetch.FETCHED).write_text(damaged)
+        reports, _rows = _run_month(tmp_path, monkeypatch, out, PARENT, CHILD, extra=("--resume",))
+        assert reports["ANZ_NZ"]["rows_written"] > 0

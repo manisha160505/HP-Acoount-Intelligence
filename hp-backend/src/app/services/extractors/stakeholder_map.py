@@ -15,6 +15,7 @@ from app.services.extractors.datasets import (
     find_file_path,
     read_dataset_records,
     requires_local_datasets,
+    without_model_headline,
 )
 from app.services.extractors.grounding import (
     GroundingReport,
@@ -695,7 +696,9 @@ def _build_account_context(account_id: str) -> tuple[str, set[str]]:
     techno = _read_dataset_records(account_id, "technographics")
     intent = _read_dataset_records(account_id, "intent_score")
     # Last 12 months only (client, 6 Oct) - the Live Signals window and rule.
-    gnews = time_windows.recent_news(_read_dataset_records(account_id, "google_news"))
+    # A model-written headline is not evidence: the article's sentence instead.
+    gnews = [without_model_headline(r) for r in
+             time_windows.recent_news(_read_dataset_records(account_id, "google_news"))]
     events = time_windows.recent_news(_read_dataset_records(account_id, "news_events"))
 
     lines = []

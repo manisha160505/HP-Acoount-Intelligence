@@ -17,6 +17,7 @@ from app.services.extractors.datasets import (
     read_dataset_records,
     read_dataset_rows,
     requires_local_datasets,
+    without_model_headline,
 )
 from app.services.extractors.grounding import (
     HP_PRODUCT_LINES,
@@ -1005,8 +1006,11 @@ def generate_opportunity_map_plays_with_gpt4o(account_id: str) -> dict:  # noqa:
                     "category intent reports no buying signal for %s" % _cat_name)
             corpus.append(_item)
 
+    # A headline the refresh had the model write is not evidence (Live Signals
+    # review): the article's own sentence stands in for it.
+    gnews_text = [without_model_headline(r) for r in gnews_records]
     news_triggers, seen = [], set()
-    for row in gnews_records + events_records:
+    for row in gnews_text + events_records:
         headline = str(row.get("event_headline") or row.get("news_announcements")
                        or row.get("summary") or row.get("title") or "").strip()
         if not headline or headline.lower() in seen:
@@ -1039,7 +1043,7 @@ def generate_opportunity_map_plays_with_gpt4o(account_id: str) -> dict:  # noqa:
     news_limit = NEWS_TRIGGER_LIMIT
     if not full_tech_stack and not intent_rows:
         gated, _ = news_feed._apply_gate(
-            news_feed._normalize_signals(gnews_records, events_records), now)
+            news_feed._normalize_signals(gnews_text, events_records), now)
         live = news_feed._dedupe(gated)[:NEWS_ONLY_TRIGGER_LIMIT]
         if live:
             news_triggers = [{

@@ -76,7 +76,13 @@ journalctl -u hp-live-signals -f                        # follow the timer's run
 
 A month is closed (`.complete`) only when the load and the report are both
 clean: an account whose searches all failed still loads last month's rows, so
-the report flags it (INCOMPLETE FETCH) and the next run retries it.
+the report flags it (INCOMPLETE FETCH) and the next run retries it. An account
+that reached its cost cap with nothing new stays flagged however often it is
+retried (a resume counts what it already spent): check it by hand and close the
+month with `LIVE_SIGNALS_ACCEPT_FAILED=1` on that one command, not in the
+settings file. A report that could not be sent (email or webhook) fails the job,
+so the host alert goes out, but does not keep the month open; send it again with
+`report.py /runs/run_YYYYMM --load-exit 0 --send` (step 4 of the live test below).
 
 ### One-account live test (before turning on the timer)
 

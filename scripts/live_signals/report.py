@@ -211,6 +211,13 @@ def client_summary(run_dir: Path, per_account: int = 3) -> str:
             "<p>Notable signals by account:</p>%s</body></html>") % (refreshed, new_total, "".join(blocks))
 
 
+# How send() starts when the report was meant to go out and did not.
+SEND_FAILED = ("email failed", "webhook failed")
+# The run is fine, its report did not go out: the job fails (the host sends
+# its alert) but the month is closed. 2 = the run itself failed.
+EXIT_NOT_SENT = 3
+
+
 def send(subject: str, text: str) -> str:
     to = [a.strip() for a in os.environ.get("LIVE_SIGNALS_REPORT_TO", "").split(",") if a.strip()]
     host = os.environ.get("SMTP_HOST", "")
@@ -218,11 +225,14 @@ def send(subject: str, text: str) -> str:
         msg = EmailMessage()
         msg["Subject"], msg["From"], msg["To"] = subject, os.environ.get("SMTP_FROM") or os.environ.get("SMTP_USER", ""), ", ".join(to)
         msg.set_content(text)
-        with smtplib.SMTP(host, int(os.environ.get("SMTP_PORT", "587")), timeout=60) as s:
-            s.starttls()
-            if os.environ.get("SMTP_USER"):
-                s.login(os.environ["SMTP_USER"], os.environ.get("SMTP_PASSWORD", ""))
-            s.send_message(msg)
+        try:
+            with smtplib.SMTP(host, int(os.environ.get("SMTP_PORT", "587")), timeout=60) as s:
+                s.starttls()
+                if os.environ.get("SMTP_USER"):
+                    s.login(os.environ["SMTP_USER"], os.environ.get("SMTP_PASSWORD", ""))
+                s.send_message(msg)
+        except (OSError, ValueError, smtplib.SMTPException) as exc:
+            return "email failed: %s" % type(exc).__name__
         return "emailed to %d recipient(s)" % len(to)
     hook = os.environ.get("LIVE_SIGNALS_WEBHOOK_URL", "")
     if hook:
@@ -231,6 +241,8 @@ def send(subject: str, text: str) -> str:
         except requests.RequestException as exc:
             # The exception text carries the URL, which is a secret (fourth review).
             return "webhook failed: %s" % type(exc).__name__
+        if not r.ok:
+            return "webhook failed: HTTP %s" % r.status_code
         return "webhook HTTP %s" % r.status_code
     return "not sent: no SMTP_HOST/LIVE_SIGNALS_REPORT_TO or LIVE_SIGNALS_WEBHOOK_URL configured"
 
@@ -251,12 +263,15 @@ def main() -> None:
     if not args.dry_run:
         (run_dir / "client_summary.html").write_text(client_summary(run_dir), encoding="utf-8")
     print(text)
+    not_sent = False
     if args.send:
         subject = "%s%sHP220 Live Signals refresh %s%s" % (
             "DRY RUN - " if args.dry_run else "", "FAILED - " if failed else "", run_dir.name,
             (" - " + args.subject_note) if args.subject_note else "")
-        print(send(subject, text))
-    sys.exit(2 if failed else 0)
+        sent = send(subject, text)
+        print(sent)
+        not_sent = sent.startswith(SEND_FAILED)
+    sys.exit(2 if failed else EXIT_NOT_SENT if not_sent else 0)
 
 
 if __name__ == "__main__":

@@ -51,6 +51,15 @@ GOOGLE_NEWS_SOURCE_FIELDS = ("event_headline", "news_announcements", "event_date
                              "source_publisher", "event_url", "company_name")
 
 
+def without_model_headline(record: dict) -> dict:
+    """A google_news row whose headline the refresh had the model write, with
+    that headline removed: readers fall back to the article's own sentence
+    (news_announcements). Other rows are returned as they are."""
+    if isinstance(record, dict) and str(record.get("headline_source") or "").strip().lower() == "model":
+        return {**record, "event_headline": ""}
+    return record
+
+
 def source_fields_only(dataset_key: str, record: dict) -> dict:
     """A record reduced to what its source said (google_news only; other
     datasets are returned as they are)."""
