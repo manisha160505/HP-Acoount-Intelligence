@@ -457,8 +457,9 @@ def account_evidence(account_id: str) -> list:
         except Exception:
             logger.debug("rulebook: %s unavailable for %s", dataset, account_id)
             continue
+        from app.services.extractors.datasets import source_fields_only
         for record in records or []:
-            for field, value in (record or {}).items():
+            for field, value in (source_fields_only(dataset, record) or {}).items():
                 text = " ".join(str(value or "").split())
                 if _is_meaningful(field, text):
                     evidence.append({"text": text, "dataset": dataset,

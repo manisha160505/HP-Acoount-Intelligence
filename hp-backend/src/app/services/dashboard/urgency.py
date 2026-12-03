@@ -313,6 +313,14 @@ GROWTH_EVENT_TERMS = (
 # general partnerships, awards, residential developments, generic capex or
 # investment with no identified growth purpose."
 GROWTH_EVENT_EXCLUSIONS = (
+    # A cut is not growth, whatever growth word it shares a headline with
+    # ("to close Hiroshima factory", "abandons wind expansion plan", "400
+    # jobs cut") - Live Signals review, 4 Dec 2026.
+    # Whole words; a trailing * is a stem ("redundanc*").
+    "to close", "will close", "closes", "closed", "closure", "closures", "closing down", "shut down",
+    "shuts down", "shuts", "abandon*", "cancel*", "scrap", "scraps", "scrapped", "decommission*",
+    "withdraws from", "withdrew from", "jobs cut", "job cuts", "cut jobs", "cuts jobs", "layoff*", "lay off",
+    "laid off", "redundanc*", "divest*", "exits", "pulls out", "pulled out", "halts", "suspends",
     "product launch", "launches product", "quarterly results",
     "earnings call", "annual results", "wins award", "award for",
     "residential", "apartment", "housing project",
@@ -350,6 +358,24 @@ def _text(value) -> str:
 
 def _lower(value) -> str:
     return _text(value).lower()
+
+
+_DEAL_WORDS = re.compile(r"(?<![a-z])(acquisition|merger|takeover|deal|purchase|transaction)(?![a-z])")
+_CLOSE_TERMS = {"to close", "will close", "closes", "closed"}
+
+
+def _excluded_growth(blob: str) -> bool:
+    """A cut or a non-event, in whole words ("shuttle" is not "shut"). Closing
+    a deal completes it: "set to close A$4.9bn Suncorp acquisition" is growth."""
+    for term in GROWTH_EVENT_EXCLUSIONS:
+        stem = term.endswith("*")
+        word = term.rstrip("*")
+        pat = r"(?<![a-z0-9])%s%s" % (re.escape(word), "" if stem else r"(?![a-z0-9])")
+        if re.search(pat, blob):
+            if term in _CLOSE_TERMS and _DEAL_WORDS.search(blob):
+                continue
+            return True
+    return False
 
 
 def _any_term(haystack: str, terms) -> bool:
@@ -794,10 +820,15 @@ def growth_expansion(social_stats: list, postings: list, news_events: list,
     growth_events = []
     for event in _recent(news_events, scored_on):
         headline = _headline(event)
-        blob = _lower("%s %s" % (headline, event.get("event_type") or ""))
+        if event.get("_from_google_news") and (
+                str(event.get("event_type") or "").lower() == "restructuring"
+                or str(event.get("direction") or "").lower() == "reduction"):
+            continue  # the refresh marked it as a cut
+        label = "" if event.get("_from_google_news") else (event.get("event_type") or "")
+        blob = _lower("%s %s" % (headline, label))
         if not headline or not _any_term(blob, GROWTH_EVENT_TERMS):
             continue
-        if _any_term(blob, GROWTH_EVENT_EXCLUSIONS):
+        if _excluded_growth(blob):
             continue
         growth_events.append(headline)
     unique_events = sorted(set(growth_events))
@@ -1185,7 +1216,10 @@ def build_urgency_score(account_id: str, scored_on: date | None = None) -> dict:
 
     # The one job selection every feature reads (hp/hiring_jobs.py).
     jobs = hiring_jobs.account_jobs(account_id).jobs
-    news = (_read_dataset_records(account_id, "google_news")
+    # google_news rows are marked: their event_type is a label the monthly
+    # refresh assigns from its topic, not something the article said, so the
+    # growth check reads their headline only (PR review, 3 Dec 2026).
+    news = ([{**r, "_from_google_news": True} for r in _read_dataset_records(account_id, "google_news")]
             + _read_dataset_records(account_id, "news_events"))
     technologies = _tech_names(account_id)
     categories = _hp_categories(account_id, domain)

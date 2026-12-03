@@ -80,6 +80,20 @@ GOOGLE_NEWS_TYPE_MAP = {
     "partnership": "Strategic",
     "hiring": "Hiring",
     "security": "Security",
+    # Written by the monthly refresh (scripts/live_signals/fetch_news.py),
+    # which maps each of the client's 31 topics to one of these with a fixed
+    # table. Listed so each lands in a category by decision, not by falling
+    # through to DEFAULT_CATEGORY.
+    "expansion": "Strategic",
+    "procurement": "Strategic",
+    "vendor_change": "Technology",
+    # Not Security: sellers read that as cyber, and these are regulator
+    # approvals and compliance findings (review of 1 Dec 2026).
+    "regulatory": "Strategic",
+    "esg": "Strategic",
+    # Job cuts, closures, cancelled projects and sales: news about the account,
+    # not growth (PR review, 3 Dec 2026).
+    "restructuring": "Strategic",
     "other": "Strategic",
 }
 
@@ -309,7 +323,11 @@ def _normalize_signals(gnews: list[dict], events: list[dict]) -> list[dict]:
             "raw_headline": raw_headline,
             "evidence_sentence": evidence,
             "event_date": _s(row, "event_date"),
-            "publication_date": "",
+            # Written by scripts/live_signals/fetch_news.py, which records when
+            # the article appeared separately from when the event happened (a
+            # new article about an old event is not a new event). Files from
+            # the earlier export have no such column and stay "".
+            "publication_date": _s(row, "publication_date"),
             "_event_dt": event_dt,
             "category": GOOGLE_NEWS_TYPE_MAP.get(raw_type, DEFAULT_CATEGORY),
             "raw_category": raw_type,
@@ -943,8 +961,10 @@ def score_news_signals(account_id: str, signals: list[dict], company_name: str) 
     # Grounding corpus: the two news datasets this feature reads, plus the
     # English the model was shown for any translated signal - an angle may
     # repeat a figure as the translation wrote it.
+    from app.services.extractors.datasets import source_fields_only
     ground = build_corpus({
-        "google_news": _read_dataset_records(account_id, "google_news"),
+        "google_news": [source_fields_only("google_news", r)
+                        for r in _read_dataset_records(account_id, "google_news")],
         "news_events": _read_dataset_records(account_id, "news_events"),
         "translations": [{"headline": s.get("headline"),
                           "evidence_sentence": s.get("evidence_sentence")}

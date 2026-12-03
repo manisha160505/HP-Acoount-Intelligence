@@ -42,6 +42,28 @@ class DatasetFileMissing(Exception):
         )
 
 
+# The google_news columns copied from the article itself. The other columns
+# of the monthly refresh's file are its own labels (topic, keywords, signal
+# type, confidence, routing, link status) or a model-written summary: none of
+# them is something the article said, so they must not count as evidence of
+# an account need, nor ground a generated claim (PR review, 3 Dec 2026).
+GOOGLE_NEWS_SOURCE_FIELDS = ("event_headline", "news_announcements", "event_date", "publication_date",
+                             "source_publisher", "event_url", "company_name")
+
+
+def source_fields_only(dataset_key: str, record: dict) -> dict:
+    """A record reduced to what its source said (google_news only; other
+    datasets are returned as they are)."""
+    if dataset_key != "google_news" or not isinstance(record, dict):
+        return record
+    fields = GOOGLE_NEWS_SOURCE_FIELDS
+    # A headline the refresh had the model write (the article's own title could
+    # not be used) is not article text either.
+    if str(record.get("headline_source") or "").strip().lower() == "model":
+        fields = tuple(f for f in fields if f != "event_headline")
+    return {k: record[k] for k in fields if k in record}
+
+
 def find_file_path(rel_path: str) -> str | None:
     """Absolute path for a stored relative path, or None if it is not here.
 

@@ -163,7 +163,13 @@ def build_corpus(records_by_dataset: dict[str, list[dict]]) -> Corpus:
     `_read_dataset_records`, so this adds no second file-reading path.
     """
     cells: list[str] = []
-    for rows in (records_by_dataset or {}).values():
+    # google_news rows written by the monthly refresh carry its own labels and
+    # a model-written summary: only what the article said may ground a claim,
+    # in every feature (Live Signals review, 4 Dec 2026).
+    from app.services.extractors.datasets import source_fields_only
+    records_by_dataset = {k: ([source_fields_only(k, r) for r in rows or []] if k == "google_news" else rows)
+                          for k, rows in (records_by_dataset or {}).items()}
+    for rows in records_by_dataset.values():
         for row in rows or []:
             if not isinstance(row, dict):
                 continue

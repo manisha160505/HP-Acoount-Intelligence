@@ -55,6 +55,8 @@ def serialize_data_file(doc: dict) -> dict:
         "file_path": doc["file_path"],
         "file_size": doc.get("file_size", 0),
         "row_count": doc.get("row_count", 0),
+        # Lets a loader tell whether an upload it lost the answer to landed.
+        "content_sha256": doc.get("content_sha256", ""),
         "status": doc.get("status", "active"),
         "uploaded_at": doc["uploaded_at"].isoformat() if isinstance(doc.get("uploaded_at"), datetime) else str(doc.get("uploaded_at", "")),
         "updated_at": doc["updated_at"].isoformat() if isinstance(doc.get("updated_at"), datetime) else str(doc.get("updated_at", ""))
@@ -190,6 +192,22 @@ async def upload_account_data(
             detail=f"Unsupported file format '{file_ext}' for dataset '{dataset_info['display_name']}'. Allowed formats: {exts_str}"
         )
 
+    # A named file to replace must be this account's active file of this
+    # dataset, checked before anything is stored: otherwise the upload would
+    # add a second active file and replace nothing (or another account's).
+    # Several ids, comma separated, replace several files at once (an account
+    # whose dataset ended up with more than one active file).
+    replace_filter = None
+    replace_ids = [x.strip() for x in (file_id_to_replace or "").split(",") if x.strip()]
+    if dataset_info["type"] != "single_file_csv" and replace_ids:
+        if not all(ObjectId.is_valid(x) for x in replace_ids):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid file_id_to_replace")
+        replace_filter = {"_id": {"$in": [ObjectId(x) for x in replace_ids]}, "account_id": account_id,
+                          "dataset_key": key_clean, "status": "active"}
+        if db["account_data_files"].count_documents(replace_filter) != len(set(replace_ids)):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                                detail="file_id_to_replace is not an active file of this account and dataset")
+
     # 4. Read File Content & Check non-empty
     content = await file.read()
     file_size = len(content)
@@ -252,9 +270,13 @@ async def upload_account_data(
     if dataset_info["type"] == "single_file_csv":
         stored_filename = f"{content_sha256[:12]}_{dataset_info['canonical_filename']}"
     else:
+        # The content hash is part of the name: the timestamp alone is in
+        # seconds, and two uploads of one name within a second (a loader
+        # restoring two backups) wrote to the same path - the second file's
+        # bytes under the first file's row (found 3 Dec 2026).
         timestamp = int(time.time())
         sanitized_name = sanitize_filename(os.path.splitext(original_filename)[0])
-        stored_filename = f"{key_clean}_{timestamp}_{sanitized_name}{file_ext}"
+        stored_filename = f"{key_clean}_{timestamp}_{content_sha256[:12]}_{sanitized_name}{file_ext}"
 
     relative_file_path = os.path.join("data", "accounts", account_id, key_clean, stored_filename).replace("\\", "/")
     absolute_file_path = os.path.join(dataset_dir, stored_filename)
@@ -272,12 +294,21 @@ async def upload_account_data(
             {"account_id": account_id, "dataset_key": key_clean, "status": "active"},
             {"$set": {"status": "replaced", "updated_at": now}}
         )
-    elif file_id_to_replace and ObjectId.is_valid(file_id_to_replace):
-        # Specific file replacement in multi-file news
-        db["account_data_files"].update_one(
-            {"_id": ObjectId(file_id_to_replace)},
-            {"$set": {"status": "replaced", "updated_at": now}}
-        )
+    elif replace_filter is not None:
+        # Specific file replacement in multi-file news: only this account's
+        # active file of this dataset (checked above, before storing). Two
+        # uploads replacing the same file at once: only the one that marks it
+        # replaced goes on; the other would leave a second active file.
+        marked = db["account_data_files"].update_many(
+            replace_filter, {"$set": {"status": "replaced", "updated_at": now}})
+        if marked.matched_count != len(set(replace_ids)):
+            # Another upload got some of them first: put back what this one
+            # marked, and refuse.
+            db["account_data_files"].update_many(
+                {"_id": replace_filter["_id"], "status": "replaced", "updated_at": now},
+                {"$set": {"status": "active"}})
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                                detail="file_id_to_replace was replaced by another upload meanwhile")
 
     new_metadata = {
         "account_id": account_id,
@@ -295,7 +326,16 @@ async def upload_account_data(
         "updated_at": now
     }
 
-    res = db["account_data_files"].insert_one(new_metadata)
+    try:
+        res = db["account_data_files"].insert_one(new_metadata)
+    except Exception:
+        # The replaced file goes back to active: a failed upload must not
+        # leave the account with no live file of this dataset.
+        if replace_filter is not None:
+            db["account_data_files"].update_many(
+                {"_id": replace_filter["_id"], "status": "replaced", "updated_at": now},
+                {"$set": {"status": "active", "updated_at": now}})
+        raise
     new_metadata["_id"] = res.inserted_id
 
     # Touch account updated_at
@@ -399,6 +439,9 @@ def delete_account_data_file(
 def download_account_data_file(
     account_id: str,
     dataset_key: str,
+    # One particular file of the dataset (active or replaced), e.g. for a
+    # backup when the dataset has several. Without it: an active file.
+    file_id: str | None = None,
     current_user: dict = Depends(require_account_access_flexible)
 ):
     if not ObjectId.is_valid(account_id):
@@ -410,11 +453,19 @@ def download_account_data_file(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Company account not found")
 
     key_clean = dataset_key.strip().lower()
-    file_doc = db["account_data_files"].find_one({
-        "account_id": account_id,
-        "$or": [{"dataset_key": key_clean}, {"category": key_clean}],
-        "status": "active"
-    })
+    if file_id:
+        if not ObjectId.is_valid(file_id):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid file ID format")
+        file_doc = db["account_data_files"].find_one({
+            "_id": ObjectId(file_id), "account_id": account_id,
+            "$or": [{"dataset_key": key_clean}, {"category": key_clean}],
+            "status": {"$in": ["active", "replaced"]}})
+    else:
+        file_doc = db["account_data_files"].find_one({
+            "account_id": account_id,
+            "$or": [{"dataset_key": key_clean}, {"category": key_clean}],
+            "status": "active"
+        })
 
     if not file_doc:
         raise HTTPException(

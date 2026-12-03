@@ -211,6 +211,11 @@ class AccountDataFileResponse(BaseModel):
     file_path: str
     file_size: int
     row_count: int
+    # The stored bytes' hash. Declared here, or FastAPI drops it from the
+    # reply: the Live Signals loader compares it to tell whether an upload it
+    # lost the answer to was stored (files uploaded before it was recorded
+    # have none).
+    content_sha256: str | None = None
     status: Literal['active', 'replaced', 'archived', 'deleted']
     uploaded_at: str
     updated_at: str
