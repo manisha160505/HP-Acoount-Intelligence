@@ -1864,3 +1864,155 @@ def test_an_exa_error_page_that_is_not_json_reports_its_status(monkeypatch):
     exa = fetch.Exa.__new__(fetch.Exa)
     exa.key, exa.meter = "k", fetch.Meter()
     assert exa.contents(["https://a.com/x"]) == {} and any("HTTP 502" in e for e in exa.meter.errors)
+
+
+# --- cost cut (4 Dec 2026) ----------------------------------------------------------
+
+def test_the_google_news_window_follows_the_search_window():
+    year = (fetch.now() - fetch.timedelta(days=365)).date().isoformat()
+    recent = (fetch.now() - fetch.timedelta(days=45)).date().isoformat()
+    assert fetch.rss_window(year) == "1y" and fetch.rss_window(recent) == "45d"
+
+
+def test_an_article_is_looked_up_once():
+    calls = []
+
+    class OneExa:
+        def search(self, name, query, **_kw):
+            calls.append(name)
+            return []
+    c = {"url": "https://news.google.com/rss/articles/x", "title": "Mazda opens plant - Nikkei",
+         "publisher": "Nikkei", "text": "", "found_by": "google_news_rss", "published": "2026-11-01"}
+    fetch.resolve(c, OneExa(), "2025-12-01")
+    assert len(calls) == 1
+
+
+def test_look_ups_stop_at_the_limit_local_language_first_to_go(monkeypatch):
+    looked = []
+    monkeypatch.setattr(fetch, "validate", lambda _gem, _acc, cands, _since, _dropped, **_kw: list(cands))
+    monkeypatch.setattr(fetch, "resolve", lambda c, _exa, _since: (looked.append(c["title"]), c)[1])
+
+    class LimitedExa:
+        resolves_left = 2
+        meter = fetch.Meter()
+    cands = [{"url": "https://news.google.com/%d" % n, "title": t, "text": "", "found_by": f, "publisher": "",
+              "published": "2026-11-01"}
+             for n, (t, f) in enumerate([("Mazda ryokan tie-up in Kyoto", "google_news_rss_local"),
+                                         ("Mazda opens new plant in Hiroshima", "google_news_rss"),
+                                         ("CX-80 sales double in Europe", "google_news_rss")])]
+    dropped = []
+    fetch.check_and_validate(None, LimitedExa(), {}, cands, "2025-12-01", dropped)
+    assert looked == ["Mazda opens new plant in Hiroshima", "CX-80 sales double in Europe"]
+    assert [d["title"] for d in dropped if d["reason"].startswith("skipped_limit")] == ["Mazda ryokan tie-up in Kyoto"]
+
+
+def test_triage_runs_on_flash_lite_and_falls_back_if_it_fails():
+    models = []
+
+    class Gem:
+        meter = fetch.Meter()
+
+        def triage_model(self):
+            return "google/gemini-2.5-flash-lite"
+
+        def json(self, system, user, model=""):
+            models.append(model)
+            return None if model else {"keep": [0], "reject": {}}
+    kept = fetch.triage(Gem(), {"display_name": "X", "domain": "x.com", "country": "AU"},
+                        [{"title": "t", "publisher": "p", "text": "s"}], [])
+    assert models == ["google/gemini-2.5-flash-lite", ""] and len(kept) == 1
+
+
+def test_flash_lite_is_priced_as_flash_lite():
+    m = fetch.Meter()
+    m.add(lite_in=1_000_000, lite_out=1_000_000)
+    assert abs(m.gemini_usd() - (fetch.LITE_IN_PER_M + fetch.LITE_OUT_PER_M)) < 1e-9
+
+
+
+def test_one_story_is_looked_up_once_and_its_other_links_are_kept():
+    a = {"url": "https://news.google.com/1", "title": "Mazda posts record first-half sales - Nikkei", "published": "2026-11-08"}
+    b = {"url": "https://news.google.com/2", "title": "Mazda posts record first half sales - Reuters", "published": "2026-11-09"}
+    c = {"url": "https://news.google.com/3", "title": "Mazda opens parts hub in Hiroshima", "published": "2026-11-09"}
+    leaders, riders = fetch.same_story_groups([a, b, c])
+    assert leaders == [a, c] and riders[id(a)] == [b]
+
+
+def test_the_pre_check_asks_flash_lite_for_a_short_answer():
+    models, systems = [], []
+
+    class Gem:
+        meter = fetch.Meter()
+
+        def triage_model(self):
+            return "google/gemini-2.5-flash-lite"
+
+        def json(self, system, user, model=""):
+            models.append(model)
+            systems.append(system)
+            items = json.loads(user[user.index("["):])
+            return {"items": [{"n": i["n"], "url": i["url"], "keep": True} for i in items]}
+    cands = [{"url": "https://news.google.com/x", "title": "Mazda opens plant", "publisher": "p", "published": "",
+              "text": ""}]
+    kept = fetch.validate(Gem(), {"display_name": "MAZDA", "domain": "mazda.com", "country": "JP"}, cands,
+                          "2025-12-01", [], precheck=True)
+    assert kept == cands and models == ["google/gemini-2.5-flash-lite"]
+    assert "ANSWER FORMAT IN PRE-CHECK MODE" in systems[0]
+
+
+# --- direct read of the Google News link (cost review) -------------------------------
+
+class _ReadExa:
+    def __init__(self, page):
+        self.page, self.searched = page, []
+        self.meter = fetch.Meter()
+
+    def read(self, _url):
+        return self.page
+
+    def search(self, name, query, **_kw):
+        self.searched.append(name)
+        return []
+
+
+GN = {"url": "https://news.google.com/rss/articles/abc", "title": "Mazda opens parts export base in Hiroshima - Nikkei",
+      "publisher": "Nikkei", "publisher_site": "nikkei.com", "text": "", "found_by": "google_news_rss",
+      "published": "2026-11-06"}
+
+
+def test_a_google_news_article_is_read_directly_without_a_search():
+    page = {"title": "Mazda opens parts export base in Hiroshima", "text": "Mazda opened a new parts export base " * 20}
+    exa = _ReadExa(page)
+    out = fetch.resolve(dict(GN), exa, "2025-12-01")
+    assert exa.searched == [] and out["read_direct"] and out["url"] == GN["url"]
+    assert not fetch.needs_text(out) and out["publisher"] == "nikkei.com" and out["published"] == "2026-11-06"
+
+
+def test_a_failed_direct_read_falls_back_to_the_search():
+    for page in ({}, {"title": "Nikkei home", "text": "Top stories today " * 30},
+                 {"title": "Mazda opens parts export base in Hiroshima", "text": "short"}):
+        exa = _ReadExa(page)
+        out = fetch.resolve(dict(GN), exa, "2025-12-01")
+        assert exa.searched and not out.get("read_direct"), page.get("title")
+
+
+def test_a_japanese_headline_matches_the_page_opening():
+    c = {**GN, "title": "マツダ、広島に部品輸出拠点を新設 - 日本経済新聞"}
+    page = {"title": "", "text": "マツダ、広島に部品輸出拠点を新設。マツダは6日、" + "本文" * 200}
+    assert fetch.read_is_the_article(c, page)
+
+
+def test_a_direct_read_row_from_a_subsidiary_site_counts_as_that_country():
+    acc = {"account_slug": "ANZ_HOLDINGS_NEW_ZEALAND_LIMITED", "display_name": "ANZ HOLDINGS (NEW ZEALAND) LIMITED",
+           "country": "NZ", "parent_child_role": "Child",
+           "group_members": [("AUSTRALIA AND NEW ZEALAND BANKING GROUP LTD", "Parent", "AU")]}
+    row = {"url": "https://news.google.com/rss/articles/x", "publisher_site": "rnz.co.nz", "headline": "ANZ closes branch",
+           "evidence": "ANZ will close the branch.", "summary": ""}
+    assert fetch.keep_group_news_that_covers(acc, [row], []) == [row]
+
+
+def test_a_direct_read_row_names_the_outlet_not_google_news():
+    c = {**GN, "text": "Mazda opened a new parts export base in Hiroshima today. " * 10, "read_direct": True}
+    row, dropped = _one(c, {"event_date": "2026-11-06", "evidence": "Mazda opened a new parts export base in Hiroshima today."})
+    assert row is not None, dropped
+    assert row["publisher"] == "nikkei.com"

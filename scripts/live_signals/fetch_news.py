@@ -87,6 +87,11 @@ from hp_news_keywords import PERIPHERAL_AREAS, area_keywords  # noqa: E402
 
 HTTP_TIMEOUT = 45
 WINDOW_DAYS = 365
+# Once an account has history (last month's loaded file), only the last 45
+# days are searched: older news was searched and checked in earlier months and
+# is carried over as it is (cost review, 4 Dec 2026: re-searching the whole
+# year every month was most of the cost).
+RECENT_DAYS = 45
 UA = {"User-Agent": "Mozilla/5.0 (compatible; HP220-LiveSignals/1.0)"}
 
 # The 14 columns of the existing google_news export, then what this script adds.
@@ -200,6 +205,14 @@ ENGLISH_EDITIONS = {
 # List prices for the run report (USD). Exa reports its own cost per call.
 GEMINI_IN_PER_M = 0.30
 GEMINI_OUT_PER_M = 2.50
+# The first filter (triage) runs on Flash-Lite (cost review); list prices.
+TRIAGE_MODEL = os.environ.get("LIVE_SIGNALS_TRIAGE_MODEL", "gemini-2.5-flash-lite")
+LITE_IN_PER_M = 0.10
+LITE_OUT_PER_M = 0.40
+# A limit on Google News headlines looked up per account (a paid search each);
+# 0 = none. Off by default: a cap drops real news from busy accounts (cost
+# review, 4 Dec 2026); each story is looked up once instead (same_story_groups).
+RESOLVE_LIMIT = 0
 # Not available to this project (Vertex 404, 3 Dec 2026); priced for when it is.
 PRO_IN_PER_M = 1.25
 PRO_OUT_PER_M = 10.0
@@ -796,6 +809,10 @@ class Meter:
         self.grounded_calls = 0
         self.pro_in = 0
         self.pro_out = 0
+        self.lite_in = 0
+        self.lite_out = 0
+        # Gemini per pipeline step: {step: [calls, tokens in, tokens out, USD]}.
+        self.steps: dict[str, list] = {}
         self.skipped_cap = 0
         self.errors: list[str] = []
         self.lock = threading.Lock()
@@ -804,6 +821,14 @@ class Meter:
         self.carried_usd = 0.0
         self.spend_file: Path | None = None
         self._saved_at = 0.0
+
+    def step(self, name: str, tokens_in: int, tokens_out: int, usd: float, calls: int = 1) -> None:
+        with self.lock:
+            row = self.steps.setdefault(name, [0, 0, 0, 0.0])
+            row[0] += calls
+            row[1] += tokens_in
+            row[2] += tokens_out
+            row[3] += usd
 
     def add(self, **counts) -> None:
         with self.lock:
@@ -847,7 +872,8 @@ class Meter:
 
     def gemini_usd(self) -> float:
         return (self.gemini_in * GEMINI_IN_PER_M + self.gemini_out * GEMINI_OUT_PER_M
-                + self.pro_in * PRO_IN_PER_M + self.pro_out * PRO_OUT_PER_M) / 1e6
+                + self.pro_in * PRO_IN_PER_M + self.pro_out * PRO_OUT_PER_M
+                + self.lite_in * LITE_IN_PER_M + self.lite_out * LITE_OUT_PER_M) / 1e6
 
     def grounded_usd(self) -> float:
         return self.grounded_calls * GROUNDED_PER_1K / 1000
@@ -970,6 +996,47 @@ def _exa_contents(self, urls: list[str]) -> dict[str, str]:
 Exa.contents = _exa_contents
 
 
+def _exa_read(self, url: str) -> dict:
+    """One page's title and text (Exa contents, about USD 0.001); {} when it
+    cannot be read."""
+    self.meter.add(exa_calls=1)
+    try:
+        with EXA_SLOTS:
+            r = requests.post("https://api.exa.ai/contents", headers={"x-api-key": self.key}, timeout=120,
+                              json={"urls": [url], "text": {"maxCharacters": 40000}, "livecrawl": "fallback"})
+        body = r.json() if r.content else {}
+    except (requests.RequestException, ValueError) as exc:
+        self.meter.error("exa read: %s" % exc)
+        return {}
+    if not r.ok:
+        self.meter.error("exa read: HTTP %s" % r.status_code)
+        return {}
+    self.meter.add(exa_usd=float(((body.get("costDollars") or {}).get("total")) or 0))
+    if any(isinstance(st, dict) and str(st.get("status", "")).lower() not in ("success", "")
+           for st in body.get("statuses") or []):
+        return {}
+    res = (body.get("results") or [{}])[0]
+    return {"title": clean(res.get("title")), "text": res.get("text") or "",
+            "published": iso_date(res.get("publishedDate"))}
+
+
+Exa.read = _exa_read
+
+
+def read_is_the_article(c: dict, page: dict) -> bool:
+    """A page read from a Google News link is the headline's article: long
+    enough, not a consent wall, and its title or opening carries the headline
+    (a home page or an error page does not)."""
+    text = page.get("text") or ""
+    if len(text) <= 300 or looks_like_consent_page(text):
+        return False
+    head = strip_publisher(c.get("title") or "")
+    if page.get("title") and similar(strip_publisher(page["title"]), head) >= 0.6:
+        return True
+    core = norm_title(head)[:20]
+    return bool(core) and core in norm_title(text[:1500])
+
+
 _CONSENT = re.compile(r"\b(accept (all )?cookies|cookie (policy|settings|consent)|we use cookies|enable javascript|"
                       r"verify you are (a )?human|access denied|subscribe to (continue|read)|sign in to (continue|read))\b",
                       re.IGNORECASE)
@@ -1087,6 +1154,20 @@ def follow_redirect(url: str) -> tuple[str, int | str]:
 # Gemini
 # ---------------------------------------------------------------------------
 
+def gemini_step(system: str) -> str:
+    """Which pipeline step a Gemini call belongs to, from its system prompt."""
+    s_ = system or ""
+    for name, prompt in (("names", "You give the names"), ("triage", TRIAGE_SYSTEM[:60]),
+                         ("evidence", EVIDENCE_SYSTEM[:60]), ("old-event screen", OLD_SCREEN_SYSTEM[:60]),
+                         ("headline check", CHECK_SYSTEM[:60]), ("merge grouping", MERGE_SYSTEM[:60]),
+                         ("merge pair check", CONFIRM_PAIRS_SYSTEM[:60])):
+        if s_.startswith(prompt):
+            return name
+    if s_.startswith(VALIDATE_SYSTEM[:60]):
+        return "pre-check" if "PRE-CHECK MODE" in s_ else "validate"
+    return "other"
+
+
 class Gemini:
     """JSON calls through the platform's own client, so the provider, model and
     retries are exactly what the dashboard uses. Grounded search goes to the
@@ -1099,6 +1180,11 @@ class Gemini:
         self.client = get_openai_client()
         if self.client is None:
             raise SystemExit("No Gemini key configured in hp-backend settings")
+
+    def triage_model(self) -> str:
+        """The first filter's model (Flash-Lite), named the way the provider expects."""
+        name = TRIAGE_MODEL.strip()
+        return self.settings._google_model(name) if name and hasattr(self.settings, "_google_model") else name
 
     def json(self, system: str, user: str, model: str = "") -> dict | None:
         for attempt in range(3):
@@ -1123,10 +1209,17 @@ class Gemini:
                 thinking = getattr(details, "reasoning_tokens", 0) or 0 if details else 0
                 tokens_in = getattr(usage, "prompt_tokens", 0) or 0
                 tokens_out = (getattr(usage, "completion_tokens", 0) or 0) + thinking
-                if "pro" in (model or ""):
+                if "lite" in (model or ""):
+                    self.meter.add(lite_in=tokens_in, lite_out=tokens_out)
+                    usd = (tokens_in * LITE_IN_PER_M + tokens_out * LITE_OUT_PER_M) / 1e6
+                elif "pro" in (model or ""):
                     self.meter.add(pro_in=tokens_in, pro_out=tokens_out)
+                    usd = (tokens_in * PRO_IN_PER_M + tokens_out * PRO_OUT_PER_M) / 1e6
                 else:
                     self.meter.add(gemini_in=tokens_in, gemini_out=tokens_out)
+                    usd = (tokens_in * GEMINI_IN_PER_M + tokens_out * GEMINI_OUT_PER_M) / 1e6
+                if hasattr(self.meter, "step"):
+                    self.meter.step(gemini_step(system), tokens_in, tokens_out, usd)
             content = ((resp.choices or [None])[0].message.content if resp.choices else "") or ""
             parsed = parse_json(content)
             if parsed:
@@ -1171,8 +1264,12 @@ class Gemini:
             self.meter.error("grounded search: %s" % problem)
             return "", [], []
         usage = body.get("usageMetadata") or {}
-        self.meter.add(gemini_in=usage.get("promptTokenCount", 0),
-                       gemini_out=usage.get("candidatesTokenCount", 0) + usage.get("thoughtsTokenCount", 0))
+        g_in = usage.get("promptTokenCount", 0)
+        g_out = usage.get("candidatesTokenCount", 0) + usage.get("thoughtsTokenCount", 0)
+        self.meter.add(gemini_in=g_in, gemini_out=g_out)
+        if hasattr(self.meter, "step"):
+            self.meter.step("grounded: " + ("confirm old" if check else "fallback search"), g_in, g_out,
+                            (g_in * GEMINI_IN_PER_M + g_out * GEMINI_OUT_PER_M) / 1e6 + GROUNDED_PER_1K / 1000)
         cand = (body.get("candidates") or [{}])[0]
         text = "".join(p.get("text", "") for p in (cand.get("content") or {}).get("parts", []))
         meta = cand.get("groundingMetadata") or {}
@@ -1241,7 +1338,9 @@ Return JSON: {{"items": [{{"n": <number>, "url": "<the item's URL exactly as giv
 # been looked up.
 PRECHECK_NOTE = """
 
-PRE-CHECK MODE: the full article text is NOT available yet, only the headline, outlet, date and a snippet. Do not reject for missing text or for "unsupported". Reject only when the headline and snippet already show: wrong_company, parent_not_subsidiary, old_event, or not_relevant. When in doubt, keep."""
+PRE-CHECK MODE: the full article text is NOT available yet, only the headline, outlet, date and a snippet. Do not reject for missing text or for "unsupported". Reject only when the headline and snippet already show: wrong_company, parent_not_subsidiary, old_event, or not_relevant. When in doubt, keep.
+ANSWER FORMAT IN PRE-CHECK MODE (replaces the format above): only keep and reason, nothing else -
+{"items": [{"n": <number>, "url": "<the item's URL exactly as given>", "keep": true/false, "reason": "<only if keep is false>"}]}"""
 
 MERGE_SYSTEM ="""You group news items that report the SAME underlying event: the same company, the same announcement or occurrence, the same main people, places, amounts and products, and event dates within a few days of each other. Headlines may differ and articles may come from different outlets or languages. Examples of the SAME event: "ANZ creates chief AI role", "ANZ poaches first AI chief Kai Yang from HSBC" and "ANZ Banking Group finds AI chief"; "ANZ to commence external audit tender process" and "ANZ launches tender for new external audit provider"; "ANZ NZ CEO to retire; Ben Kelleher to take over" and "ANZ NZ names Ben Kelleher as next CEO". Several outlets reporting one plan or announcement are the SAME event even with different wording and figures in different currencies, e.g. "Murata plans about 1 trillion yen for capacitors" and "Murata unveils JPY 1 trillion MLCC expansion plan". NOT the same event: a regulatory disclosure statement and a news story about lending trends; quarterly results and an interview about an investment theme; two separate appointments (a CEO named in June and a chief risk officer named in November), two announcements made on the same day about different things (a stake in a wind farm and a withdrawal from another project; results and a plant delay), an acquisition announced and later completed, a holiday schedule and an AI project. When unsure, do not group.
 Return JSON: {"groups": [[ids of items that are the same event], ...]} containing only groups with two or more ids."""
@@ -1288,6 +1387,13 @@ def local_names(gem: Gemini, acc: dict) -> dict:
     return {"english": english, "local": locs}
 
 
+def rss_window(since: str) -> str:
+    """Google News' "when:" for a search from since to today: 1y for a year,
+    else the days (when:45d)."""
+    days = (now().date() - date.fromisoformat(since)).days
+    return "1y" if days >= 360 else "%dd" % max(1, days)
+
+
 def collect(acc: dict, names: dict, exa: Exa, meter: Meter, raw: Path, since: str, num: int) -> list[dict]:
     cands: list[dict] = []
     country = acc["country"]
@@ -1309,13 +1415,13 @@ def collect(acc: dict, names: dict, exa: Exa, meter: Meter, raw: Path, since: st
         # none of them out (two expansion topics had none).
         per_topic = [area_keywords(t)[:4] for t in topics]
         kws = [k for rank in range(4) for ks in per_topic if rank < len(ks) for k in [ks[rank]]]
-        rss_q = '"%s" (%s) when:1y' % (name, " OR ".join('"%s"' % k for k in kws[:10]))
+        rss_q = '"%s" (%s) when:%s' % (name, " OR ".join('"%s"' % k for k in kws[:10]), rss_window(since))
         for c in google_news_rss(rss_q, english_edition, meter, raw / ("rss_en_%s.xml" % gkey)):
             cands.append({**c, "found_by": "google_news_rss", "group_hint": gkey})
     # Local press: the name alone; Gemini tags the topic later.
     if country in RSS_EDITIONS:
         for i, local in enumerate(names["local"]):
-            for c in google_news_rss('"%s" when:1y' % local, RSS_EDITIONS[country], meter,
+            for c in google_news_rss('"%s" when:%s' % (local, rss_window(since)), RSS_EDITIONS[country], meter,
                                      raw / ("rss_local_%d.xml" % i)):
                 cands.append({**c, "found_by": "google_news_rss_local", "group_hint": ""})
     return cands
@@ -1370,9 +1476,13 @@ def triage(gem: Gemini, acc: dict, cands: list[dict], dropped: list[dict]) -> li
     kept = []
     for start in range(0, len(cands), 40):
         batch = cands[start:start + 40]
-        res = gem.json(TRIAGE_SYSTEM + UNTRUSTED, account_brief(acc) + "\n\nResults:\n" + items_json(
+        prompt = account_brief(acc) + "\n\nResults:\n" + items_json(
             [{"n": i, "headline": c["title"], "outlet": c["publisher"], "snippet": c["text"][:200]}
-             for i, c in enumerate(batch)]))
+             for i, c in enumerate(batch)])
+        lite = gem.triage_model() if hasattr(gem, "triage_model") else ""
+        res = gem.json(TRIAGE_SYSTEM + UNTRUSTED, prompt, model=lite) if lite else             gem.json(TRIAGE_SYSTEM + UNTRUSTED, prompt)
+        if res is None and lite:
+            res = gem.json(TRIAGE_SYSTEM + UNTRUSTED, prompt)   # the usual model, if Flash-Lite failed
         if res is None:
             kept.extend(batch)  # never lose candidates to a failed call
             continue
@@ -1396,14 +1506,25 @@ def resolve(c: dict, exa: Exa, since: str) -> dict:
             c = {**c, "url": final}
     if c.get("text") and len(c["text"]) > 300 and not is_google_news(c["url"]):
         return c
+    # The article read straight from its Google News link (cost review: about
+    # USD 0.001 against USD 0.007 for a search). The row keeps the Google News
+    # link, which opens the article; the outlet's site comes from the feed.
+    if is_google_news(c["url"]) and hasattr(exa, "read"):
+        page = exa.read(c["url"])
+        if page and read_is_the_article(c, page):
+            feed_date = (c.get("found_by") or "").startswith("google_news") and c["published"]
+            return {**c, "text": page["text"], "read_direct": True,
+                    "published": feed_date or page.get("published") or c["published"],
+                    "date_from": "feed" if feed_date else ("exa" if page.get("published") else c.get("date_from", "")),
+                    "publisher": c.get("publisher_site") or c.get("publisher") or ""}
     # Find the article itself on Exa by its headline: gives the publisher URL
     # and the text needed to check the article supports the headline.
     # F4: a second attempt with the outlet's name. Unresolved links are marked
     # at the link check, never passed off as checked.
+    # One attempt by the headline (cost review: the second attempt, with the
+    # outlet's name, cost a fifth of the run for few extra articles).
     title = strip_publisher(c["title"])
     attempts = [title]
-    if c.get("publisher"):
-        attempts.append("%s %s" % (title, c["publisher"]))
     for n, query in enumerate(attempts):
         for hit in exa.search("resolve%d_%s" % (n, slug(title)[:40]), query, since=since, num=3, news_only=False):
             if not same_article(c, hit):
@@ -1453,6 +1574,8 @@ def looks_like_filename(text: str) -> bool:
 
 
 def needs_text(c: dict) -> bool:
+    if c.get("read_direct") and len(c.get("text") or "") > 300:
+        return False            # read straight from its Google News link
     return is_google_news(c["url"]) or "grounding-api-redirect" in (c["url"] or "") \
         or not c["url"] or len(c.get("text") or "") <= 300
 
@@ -1493,12 +1616,14 @@ def metadata_date_suspect(c: dict, run_date: str) -> bool:
     return published >= recent
 
 
-def _judge(gem: Gemini, system: str, acc: dict, batch: list[dict]) -> dict[int, dict]:
-    res = gem.json(system + UNTRUSTED, account_brief(acc) + "\nToday (UTC): %s\n\nItems:\n" % now().date().isoformat()
-                   + items_json([{"n": i, "url": c["url"], "headline": c["title"], "outlet": c["publisher"],
-                                  "published_metadata_may_be_wrong": c["published"] or "unknown",
-                                  "article_text": (c.get("text") or "(no article text available)")[:2500]}
-                                 for i, c in enumerate(batch)]))
+def _judge(gem: Gemini, system: str, acc: dict, batch: list[dict], model: str = "") -> dict[int, dict]:
+    user = account_brief(acc) + "\nToday (UTC): %s\n\nItems:\n" % now().date().isoformat() + items_json(
+        [{"n": i, "url": c["url"], "headline": c["title"], "outlet": c["publisher"],
+          "published_metadata_may_be_wrong": c["published"] or "unknown",
+          "article_text": (c.get("text") or "(no article text available)")[:2500]} for i, c in enumerate(batch)])
+    res = gem.json(system + UNTRUSTED, user, model=model) if model else gem.json(system + UNTRUSTED, user)
+    if res is None and model:
+        res = gem.json(system + UNTRUSTED, user)          # the usual model, if Flash-Lite failed
     return _echoed(res, batch)
 
 
@@ -1547,7 +1672,12 @@ def validate(gem: Gemini, acc: dict, cands: list[dict], cutoff: str, dropped: li
         if not todo:
             break
         chunks = [todo[k:k + size] for k in range(0, len(todo), size)]
-        for ids, got in pmap(lambda ids: (ids, _judge(gem, system, acc, [cands[i] for i in ids])),
+        # The pre-check is a filter on headlines: Flash-Lite, short answers
+        # (cost review: it was a third of the Gemini cost, mostly the full
+        # validation form it filled in for every headline). The full
+        # validation of every kept item is unchanged.
+        lite = gem.triage_model() if precheck and hasattr(gem, "triage_model") else ""
+        for ids, got in pmap(lambda ids: (ids, _judge(gem, system, acc, [cands[i] for i in ids], lite)),
                              chunks, workers=GEMINI_PARALLEL):
             for local, v in got.items():
                 verdicts[ids[local]] = v
@@ -1715,7 +1845,10 @@ def validate(gem: Gemini, acc: dict, cands: list[dict], cutoff: str, dropped: li
                 "headline": headline, "evidence": clean(v.get("evidence")),
                 "summary": clean(v.get("summary")),
                 # N11: the outlet is the link's site, not a name from a feed.
-                "publisher": host(c["url"]) or c.get("publisher", ""),
+                # A Google News link read directly: the outlet's site from the
+                # feed, not news.google.com.
+                "publisher": (c.get("publisher_site") or c.get("publisher", "")) if c.get("read_direct")
+                else (host(c["url"]) or c.get("publisher", "")),
                 "date_note": date_note,
                 "headline_source": headline_source,
                 "direction": direction_of(clean(v.get("direction")), c["title"], clean(v.get("headline"))),
@@ -1756,6 +1889,23 @@ def pmap(fn, items: list, workers: int = 6) -> list:
         return list(pool.map(fn, items))
 
 
+def same_story_groups(items: list[dict]) -> tuple[list[dict], dict[int, list[dict]]]:
+    """Headlines needing a look-up, one per story: near-identical headlines
+    (similarity 0.6 or more) within three days are one story. Returns the
+    leaders, and for each leader (by id) the headlines that ride on it."""
+    leaders: list[dict] = []
+    riders: dict[int, list[dict]] = {}
+    for c in items:
+        title = strip_publisher(c.get("title") or "")
+        lead = next((L for L in leaders if similar(title, strip_publisher(L.get("title") or "")) >= 0.6
+                     and _days_apart(c.get("published") or "", L.get("published") or "") <= 3), None)
+        if lead is None:
+            leaders.append(c)
+        else:
+            riders.setdefault(id(lead), []).append(c)
+    return leaders, riders
+
+
 def check_and_validate(gem: Gemini, exa: Exa, acc: dict, cands: list[dict], since: str,
                        dropped: list[dict]) -> list[dict]:
     """Candidates without article text are pre-checked on what is known, and
@@ -1765,8 +1915,28 @@ def check_and_validate(gem: Gemini, exa: Exa, acc: dict, cands: list[dict], sinc
     # Near the cost cap the local-language results are the ones left unread,
     # not the checking of what was found (review, cost section).
     pending.sort(key=lambda c: c["found_by"] == "google_news_rss_local")
+    # At most RESOLVE_LIMIT look-ups per account (cost review); the rest are
+    # logged, local-language ones first to go.
+    # Each story once: a headline that is the same story as another (from
+    # another outlet, within days) rides on that one's look-up and is kept as
+    # its supporting link - no event is lost, fewer paid searches.
+    pending, riders = same_story_groups(pending)
+    left = getattr(exa, "resolves_left", None)
+    if left:
+        for c in pending[max(0, left):]:
+            dropped.append({**c, "stage": "resolve", "reason": "skipped_limit (article not looked up)"})
+        pending = pending[:max(0, left)]
+        exa.resolves_left = left - len(pending)
     resolved = []
-    for c in pmap(lambda c: resolve(c, exa, since), pending):
+    looked = pmap(lambda c: resolve(c, exa, since), pending)
+    for lead, c in zip(pending, looked):
+        extra = [r["url"] for r in riders.get(id(lead), []) if r.get("url")]
+        if extra:
+            have = [u for u in (c.get("supporting_urls") or "").split(" | ") if u]
+            c["supporting_urls"] = " | ".join(dict.fromkeys(have + extra))
+            for r in riders[id(lead)]:
+                dropped.append({**r, "stage": "resolve", "reason": "same_story_as (%s)" % (lead.get("title") or "")[:80]})
+    for c in looked:
         if not c["url"]:
             continue
         if needs_text(c):
@@ -2690,13 +2860,28 @@ def fetch_account(acc: dict, args, out_root: Path, exa_key: str) -> dict:
     since = (now() - timedelta(days=WINDOW_DAYS)).date().isoformat()
     dropped: list[dict] = []
     started = time.time()
+    exa.resolves_left = getattr(args, "resolve_limit", RESOLVE_LIMIT)
+    # Last month's loaded rows: their links and headlines are not searched for
+    # or paid for again, and with them only the recent days are searched.
+    known_urls, known_titles = set(), set()
+    history, _from = history_file(args, acc["account_slug"])
+    if history is not None:
+        for r in read_previous(history, since):
+            for u in [r.get("event_url") or ""] + (r.get("supporting_urls") or "").split(" | "):
+                if u:
+                    known_urls.add(norm_url(u))
+            if r.get("event_headline"):
+                known_titles.add(norm_title(r["event_headline"]))
+    search_since = since
+    if known_urls and not getattr(args, "full_year", False):
+        search_since = max(since, (now() - timedelta(days=RECENT_DAYS)).date().isoformat())
 
     names = local_names(gem, acc)
     # The names it is known by, for the checks that ask whether a text names it.
     acc = {**acc, "aliases": [names["english"], *names["local"], acc.get("search_name", "")]}
     print("  %s names: %s / local %s" % (acc["account_slug"], names["english"], names["local"]), flush=True)
 
-    cands = collect(acc, names, exa, meter, raw, since, args.max_results)
+    cands = collect(acc, names, exa, meter, raw, search_since, args.max_results)
     found_counts = {}
     for c in cands:
         found_counts[c["found_by"]] = found_counts.get(c["found_by"], 0) + 1
@@ -2704,6 +2889,16 @@ def fetch_account(acc: dict, args, out_root: Path, exa_key: str) -> dict:
     for c in [c for c in cands if is_social(c["url"])]:
         dropped.append({**c, "stage": "search", "reason": "social_post"})
     cands = dedupe_candidates([c for c in cands if not is_social(c["url"])], dropped)
+    known_skipped = 0
+    if known_urls or known_titles:
+        fresh = []
+        for c in cands:
+            if norm_url(c["url"]) in known_urls or norm_title(c["title"]) in known_titles:
+                known_skipped += 1
+                dropped.append({**c, "stage": "search", "reason": "already_in_history"})
+            else:
+                fresh.append(c)
+        cands = fresh
     after_dedupe = len(cands)
     cands = triage(gem, acc, cands, dropped)
     after_triage = len(cands)
@@ -2715,7 +2910,7 @@ def fetch_account(acc: dict, args, out_root: Path, exa_key: str) -> dict:
     empty_groups = [g for g in TOPIC_GROUPS if g not in covered]
     fallback_found = 0
     if empty_groups and not args.skip_fallback:
-        extra = fallback(gem, exa, acc, names, empty_groups, since, args.max_results)
+        extra = fallback(gem, exa, acc, names, empty_groups, search_since, args.max_results)
         known = {norm_url(k["url"]) for k in kept} | {norm_title(k["title"]) for k in kept}
         extra = [c for c in extra if not is_social(c["url"])
                  and norm_url(c["url"]) not in known and norm_title(c["title"]) not in known]
@@ -2733,7 +2928,7 @@ def fetch_account(acc: dict, args, out_root: Path, exa_key: str) -> dict:
     # Links: only a page that is gone (404/410) drops the row.
     if not args.skip_link_check:
         for k, status in zip(kept, pmap(lambda k: check_link(k["url"]), kept)):
-            k["link_status"] = status
+            k["link_status"] = "google news link (article read)" if k.get("read_direct") else status
         for k in [k for k in kept if k["link_status"].startswith("broken")]:
             dropped.append({**k, "title": k["headline"], "stage": "link_check", "reason": k["link_status"]})
         kept = [k for k in kept if not k["link_status"].startswith("broken")]
@@ -2748,6 +2943,7 @@ def fetch_account(acc: dict, args, out_root: Path, exa_key: str) -> dict:
     kept = keep_group_news_that_covers(acc, kept, dropped, names)
 
     state = {"acc": acc, "meter": meter, "gem": gem, "since": since, "dropped": dropped, "kept": kept,
+             "search_since": search_since, "known_skipped": known_skipped,
              "names": names, "started": started, "found_counts": found_counts, "after_dedupe": after_dedupe,
              "after_triage": after_triage, "fallback_found": fallback_found, "shared_in": 0,
              "handoff": handoff}
@@ -2757,14 +2953,14 @@ def fetch_account(acc: dict, args, out_root: Path, exa_key: str) -> dict:
 
 FETCHED = "fetched.json"
 _STATE_KEYS = ("since", "dropped", "kept", "names", "found_counts", "after_dedupe", "after_triage",
-               "fallback_found", "handoff")
+               "fallback_found", "handoff", "search_since", "known_skipped")
 
 
 def save_fetched(out_root: Path, state: dict) -> None:
     """What an account's fetch found and checked, kept so that a resumed run
     builds on it instead of paying for it again (third review, High 2)."""
     meter = state["meter"]
-    data = {k: state[k] for k in _STATE_KEYS}
+    data = {k: state.get(k) for k in _STATE_KEYS}
     data["spent_usd"] = round(meter.total_usd(), 4)
     data["errors"] = list(meter.errors)
     data["skipped_cap"] = meter.skipped_cap
@@ -2995,7 +3191,10 @@ def keep_group_news_that_covers(acc: dict, kept: list[dict], dropped: list[dict]
                                     for _n, role, c in acc.get("group_members") or [] if role.startswith("Parent"))
     out = []
     for it in kept:
-        if by_site and host(it.get("url", "")).endswith(tld):
+        # A Google News link (article read directly) is judged by the outlet's
+        # site from the feed.
+        site = (it.get("publisher_site") or "") if is_google_news(it.get("url") or "") else host(it.get("url", ""))
+        if by_site and site.endswith(tld):
             out.append(it)
             continue
         # The article's own reading - its headline, evidence and summary - not
@@ -3122,12 +3321,15 @@ def finish_account(state: dict, args, out_root: Path) -> dict:
         "carried_from_previous": len(previous),
         "history_from": history_from,
         "previous_rows_ignored_unvalidated": ignored_previous,
+        "search_from": state.get("search_since", since),
+        "skipped_already_in_history": state.get("known_skipped", 0),
         "rows_written": len(rows),
         "dropped_by_reason": json.dumps(dict(sorted(reasons.items(), key=lambda kv: -kv[1]))),
         "topic_groups_still_empty": ", ".join(g for g in TOPIC_GROUPS if g not in covered),
         "topics_covered_new": len(topics_covered),
         "links_not_verified": sum(1 for k in kept if k.get("link_status", "").startswith("unverified")),
         "google_news_links_kept": sum(1 for k in kept if is_google_news(k["url"])),
+        "read_direct_kept": sum(1 for k in kept if k.get("read_direct")),
         "exa_calls": meter.exa_calls,
         "exa_usd": round(meter.exa_usd, 4),
         "rss_calls": meter.rss_calls,
@@ -3135,6 +3337,8 @@ def finish_account(state: dict, args, out_root: Path) -> dict:
         "gemini_tokens_in": meter.gemini_in,
         "gemini_tokens_out": meter.gemini_out,
         "gemini_usd": round(meter.gemini_usd(), 4),
+        "gemini_by_step": {k: {"calls": v[0], "tokens_in": v[1], "tokens_out": v[2], "usd": round(v[3], 4)}
+                           for k, v in sorted(getattr(meter, "steps", {}).items(), key=lambda kv: -kv[1][3])},
         "grounded_calls": meter.grounded_calls,
         "grounded_usd": round(meter.grounded_usd(), 4),
         "total_usd": round(meter.total_usd(), 4),
@@ -3246,6 +3450,10 @@ def main() -> None:
     ap.add_argument("--skip-fallback", action="store_true")
     ap.add_argument("--skip-link-check", action="store_true")
     ap.add_argument("--workers", type=int, default=5, help="accounts processed at the same time")
+    ap.add_argument("--resolve-limit", type=int, default=RESOLVE_LIMIT,
+                    help="most Google News headlines looked up on Exa per account")
+    ap.add_argument("--full-year", action="store_true",
+                    help="search the whole 12 months even when the account has history")
     ap.add_argument("--cap-usd", type=float, default=COST_CAP_USD,
                     help="stop searching for an account once it has cost this much (0 = no cap)")
     args = ap.parse_args()
