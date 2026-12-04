@@ -2016,3 +2016,23 @@ def test_a_direct_read_row_names_the_outlet_not_google_news():
     row, dropped = _one(c, {"event_date": "2026-11-06", "evidence": "Mazda opened a new parts export base in Hiroshima today."})
     assert row is not None, dropped
     assert row["publisher"] == "nikkei.com"
+
+
+# --- short answers: a row id instead of the link (cost review) -----------------------
+
+def test_rows_carry_a_short_id_and_answers_are_matched_by_it():
+    a, b = {"url": "https://news.google.com/rss/articles/aaa"}, {"url": "https://news.google.com/rss/articles/bbb"}
+    sent = json.loads(fetch.items_json([{"n": 0, **a, "headline": "x"}, {"n": 1, **b, "headline": "y"}]))
+    assert sent[0]["id"] == fetch.row_id(a["url"]) and len(sent[0]["id"]) == 7 and sent[0]["id"] != sent[1]["id"]
+    ok = {"items": [{"n": 0, "id": sent[0]["id"], "keep": True}, {"n": 1, "id": sent[1]["id"], "keep": False}]}
+    assert set(fetch._echoed(ok, [a, b])) == {0, 1}
+    swapped = {"items": [{"n": 0, "id": sent[1]["id"], "keep": True}, {"n": 1, "id": sent[0]["id"], "keep": True}]}
+    assert fetch._echoed(swapped, [a, b]) == {}          # numbered for one row, written about another
+    by_link = {"items": [{"n": 0, "url": a["url"], "keep": True}]}
+    assert set(fetch._echoed(by_link, [a, b])) == {0}    # an answer that repeats the link still counts
+
+
+def test_answers_ask_for_the_row_id_not_the_link():
+    for prompt in (fetch.VALIDATE_SYSTEM, fetch.PRECHECK_NOTE, fetch.CHECK_SYSTEM, fetch.OLD_SCREEN_SYSTEM,
+                   fetch.EVIDENCE_SYSTEM):
+        assert '"id"' in prompt and "URL exactly as given" not in prompt
