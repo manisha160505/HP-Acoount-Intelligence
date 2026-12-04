@@ -87,11 +87,13 @@ from hp_news_keywords import PERIPHERAL_AREAS, area_keywords  # noqa: E402
 
 HTTP_TIMEOUT = 45
 WINDOW_DAYS = 365
-# Once an account has history (last month's loaded file), only the last 45
-# days are searched: older news was searched and checked in earlier months and
-# is carried over as it is (cost review, 4 Dec 2026: re-searching the whole
-# year every month was most of the cost).
-RECENT_DAYS = 45
+# Once an account has validated history (the last loaded file), only the days
+# since that file's run are searched, with a margin: older news was searched
+# and checked then and is carried over as it is (cost review, 4 Dec 2026:
+# re-searching the whole year every month was most of the cost). Review of
+# #119: counted from the history run's own date, not from today, so a missed
+# month leaves no gap.
+HISTORY_MARGIN_DAYS = 7
 UA = {"User-Agent": "Mozilla/5.0 (compatible; HP220-LiveSignals/1.0)"}
 
 # The 14 columns of the existing google_news export, then what this script adds.
@@ -205,8 +207,13 @@ ENGLISH_EDITIONS = {
 # List prices for the run report (USD). Exa reports its own cost per call.
 GEMINI_IN_PER_M = 0.30
 GEMINI_OUT_PER_M = 2.50
-# The first filter (triage) runs on Flash-Lite (cost review); list prices.
-TRIAGE_MODEL = os.environ.get("LIVE_SIGNALS_TRIAGE_MODEL", "gemini-2.5-flash-lite")
+# The first filter (triage) and the pre-check run on the usual model. They can
+# be moved to a cheaper one (e.g. gemini-2.5-flash-lite) with this setting, but
+# a side-by-side check (review of #119, run D candidates) found Flash-Lite
+# rejecting real news Flash kept both times - Mazda's sales figures, a data
+# breach - and a story rejected there never reaches the full check. The saving
+# was about USD 5 a month. Flash-Lite list prices are kept for the report.
+TRIAGE_MODEL = os.environ.get("LIVE_SIGNALS_TRIAGE_MODEL", "")
 LITE_IN_PER_M = 0.10
 LITE_OUT_PER_M = 0.40
 # A limit on Google News headlines looked up per account (a paid search each);
@@ -983,13 +990,23 @@ def _exa_contents(self, urls: list[str]) -> dict[str, str]:
         except (requests.RequestException, ValueError) as exc:
             self.meter.error("exa contents: %s" % exc)
             continue
+        if not isinstance(body, dict):
+            self.meter.error("exa contents: unexpected reply")
+            continue
         self.meter.add(exa_usd=float(((body.get("costDollars") or {}).get("total")) or 0))
         failed = {norm_url(st.get("id") or "") for st in body.get("statuses") or []
                   if isinstance(st, dict) and str(st.get("status", "")).lower() not in ("success", "")}
         for res in body.get("results") or []:
-            url = norm_url(res.get("url") or res.get("id") or "")
-            if url not in failed:
-                out[url] = res.get("text") or ""
+            if not isinstance(res, dict):
+                continue
+            # Matched by the address asked for (Exa's id) as well as the one it
+            # read (review of #119: a Google News link can come back as the
+            # publisher's address, and the row would then read as unreadable).
+            keys = {norm_url(res.get("id") or ""), norm_url(res.get("url") or "")} - {""}
+            if keys & failed:
+                continue
+            for key in keys:
+                out[key] = res.get("text") or ""
     return out
 
 
@@ -998,24 +1015,37 @@ Exa.contents = _exa_contents
 
 def _exa_read(self, url: str) -> dict:
     """One page's title and text (Exa contents, about USD 0.001); {} when it
-    cannot be read."""
+    cannot be read. A look-up: stopped by the cost cap like a search."""
+    if self.meter.over_cap():
+        self.meter.add(skipped_cap=1)
+        return {}
     self.meter.add(exa_calls=1)
     try:
         with EXA_SLOTS:
             r = requests.post("https://api.exa.ai/contents", headers={"x-api-key": self.key}, timeout=120,
                               json={"urls": [url], "text": {"maxCharacters": 40000}, "livecrawl": "fallback"})
-        body = r.json() if r.content else {}
-    except (requests.RequestException, ValueError) as exc:
+    except requests.RequestException as exc:
         self.meter.error("exa read: %s" % exc)
         return {}
+    # A page Exa will not read is normal: the search by headline follows, so it
+    # is not counted as a run error (an error makes next month search the
+    # whole year). An outage shows in the search that follows.
     if not r.ok:
-        self.meter.error("exa read: HTTP %s" % r.status_code)
+        return {}
+    try:
+        body = r.json() if r.content else {}
+    except ValueError:
+        return {}
+    if not isinstance(body, dict):
+        self.meter.error("exa read: unexpected reply")
         return {}
     self.meter.add(exa_usd=float(((body.get("costDollars") or {}).get("total")) or 0))
     if any(isinstance(st, dict) and str(st.get("status", "")).lower() not in ("success", "")
            for st in body.get("statuses") or []):
         return {}
     res = (body.get("results") or [{}])[0]
+    if not isinstance(res, dict):
+        return {}
     return {"title": clean(res.get("title")), "text": res.get("text") or "",
             "published": iso_date(res.get("publishedDate"))}
 
@@ -1033,8 +1063,8 @@ def read_is_the_article(c: dict, page: dict) -> bool:
     head = strip_publisher(c.get("title") or "")
     if page.get("title") and similar(strip_publisher(page["title"]), head) >= 0.6:
         return True
-    core = norm_title(head)[:20]
-    return bool(core) and core in norm_title(text[:1500])
+    core = norm_title(head)[:40]
+    return len(core) >= 12 and core in norm_title(text[:1500])
 
 
 _CONSENT = re.compile(r"\b(accept (all )?cookies|cookie (policy|settings|consent)|we use cookies|enable javascript|"
@@ -1182,7 +1212,8 @@ class Gemini:
             raise SystemExit("No Gemini key configured in hp-backend settings")
 
     def triage_model(self) -> str:
-        """The first filter's model (Flash-Lite), named the way the provider expects."""
+        """The first filter's model if one is set, named the way the provider
+        expects; "" means the usual model."""
         name = TRIAGE_MODEL.strip()
         return self.settings._google_model(name) if name and hasattr(self.settings, "_google_model") else name
 
@@ -1492,7 +1523,8 @@ def triage(gem: Gemini, acc: dict, cands: list[dict], dropped: list[dict]) -> li
             [{"n": i, "headline": c["title"], "outlet": c["publisher"], "snippet": c["text"][:200]}
              for i, c in enumerate(batch)])
         lite = gem.triage_model() if hasattr(gem, "triage_model") else ""
-        res = gem.json(TRIAGE_SYSTEM + UNTRUSTED, prompt, model=lite) if lite else             gem.json(TRIAGE_SYSTEM + UNTRUSTED, prompt)
+        res = gem.json(TRIAGE_SYSTEM + UNTRUSTED, prompt, model=lite) if lite else \
+            gem.json(TRIAGE_SYSTEM + UNTRUSTED, prompt)
         if res is None and lite:
             res = gem.json(TRIAGE_SYSTEM + UNTRUSTED, prompt)   # the usual model, if Flash-Lite failed
         if res is None:
@@ -1685,10 +1717,10 @@ def validate(gem: Gemini, acc: dict, cands: list[dict], cutoff: str, dropped: li
         if not todo:
             break
         chunks = [todo[k:k + size] for k in range(0, len(todo), size)]
-        # The pre-check is a filter on headlines: Flash-Lite, short answers
-        # (cost review: it was a third of the Gemini cost, mostly the full
-        # validation form it filled in for every headline). The full
-        # validation of every kept item is unchanged.
+        # The pre-check is a filter on headlines with short answers (cost
+        # review: it was a third of the Gemini cost, mostly the full
+        # validation form it filled in for every headline), on the first
+        # filter's model. The full validation of every kept item is unchanged.
         lite = gem.triage_model() if precheck and hasattr(gem, "triage_model") else ""
         for ids, got in pmap(lambda ids: (ids, _judge(gem, system, acc, [cands[i] for i in ids], lite)),
                              chunks, workers=GEMINI_PARALLEL):
@@ -1902,15 +1934,22 @@ def pmap(fn, items: list, workers: int = 6) -> list:
         return list(pool.map(fn, items))
 
 
+# Headlines this alike, with the same figures and acronyms, within three days
+# are one story (review of #119: 0.6 alone made "ANZ appoints X as CFO" and
+# "... Y as CRO" one story).
+SAME_STORY_SIMILARITY = 0.75
+
+
 def same_story_groups(items: list[dict]) -> tuple[list[dict], dict[int, list[dict]]]:
-    """Headlines needing a look-up, one per story: near-identical headlines
-    (similarity 0.6 or more) within three days are one story. Returns the
-    leaders, and for each leader (by id) the headlines that ride on it."""
+    """Headlines needing a look-up, one per story. Returns the leaders, and
+    for each leader (by id) the other copies of its story, in order."""
     leaders: list[dict] = []
     riders: dict[int, list[dict]] = {}
     for c in items:
         title = strip_publisher(c.get("title") or "")
-        lead = next((L for L in leaders if similar(title, strip_publisher(L.get("title") or "")) >= 0.6
+        lead = next((L for L in leaders
+                     if similar(title, strip_publisher(L.get("title") or "")) >= SAME_STORY_SIMILARITY
+                     and _key_tokens(title) == _key_tokens(L.get("title") or "")
                      and _days_apart(c.get("published") or "", L.get("published") or "") <= 3), None)
         if lead is None:
             leaders.append(c)
@@ -1919,47 +1958,91 @@ def same_story_groups(items: list[dict]) -> tuple[list[dict], dict[int, list[dic
     return leaders, riders
 
 
+# A rejection that is about the story itself, so another outlet's copy of it
+# would be rejected too. Anything else (no text, no evidence or date in this
+# copy, a consent page) is about the copy, and the next copy is tried.
+STORY_REJECTIONS = ("not_relevant", "wrong_company", "parent_not_subsidiary", "old_event", "no_topic_fits",
+                    "duplicate", "social_post")
+
+
 def check_and_validate(gem: Gemini, exa: Exa, acc: dict, cands: list[dict], since: str,
                        dropped: list[dict]) -> list[dict]:
     """Candidates without article text are pre-checked on what is known, and
-    only the survivors are looked up (an Exa call each) before the full check."""
+    only the survivors are looked up (an Exa call each) before the full check.
+
+    Each story is looked up once: the other copies of it (another outlet,
+    within days) are its backups. When the copy tried cannot be read, or fails
+    the check on something about that copy, the next copy is looked up and
+    checked (review of #119: they used to be dropped before the main copy was
+    checked, so a story whose main copy failed was lost). When a copy passes,
+    the others become its supporting links."""
     ready = [c for c in cands if not needs_text(c)]
     pending = validate(gem, acc, [c for c in cands if needs_text(c)], since, dropped, precheck=True)
     # Near the cost cap the local-language results are the ones left unread,
     # not the checking of what was found (review, cost section).
     pending.sort(key=lambda c: c["found_by"] == "google_news_rss_local")
-    # At most RESOLVE_LIMIT look-ups per account (cost review); the rest are
+    leaders, riders = same_story_groups(pending)
+    stories = [[lead] + riders.get(id(lead), []) for lead in leaders]
+    # An optional limit on look-ups per account (off by default); the rest are
     # logged, local-language ones first to go.
-    # Each story once: a headline that is the same story as another (from
-    # another outlet, within days) rides on that one's look-up and is kept as
-    # its supporting link - no event is lost, fewer paid searches.
-    pending, riders = same_story_groups(pending)
     left = getattr(exa, "resolves_left", None)
-    if left:
-        for c in pending[max(0, left):]:
-            dropped.append({**c, "stage": "resolve", "reason": "skipped_limit (article not looked up)"})
-        pending = pending[:max(0, left)]
-        exa.resolves_left = left - len(pending)
-    resolved = []
-    looked = pmap(lambda c: resolve(c, exa, since), pending)
-    for lead, c in zip(pending, looked):
-        extra = [r["url"] for r in riders.get(id(lead), []) if r.get("url")]
-        if extra:
-            have = [u for u in (c.get("supporting_urls") or "").split(" | ") if u]
-            c["supporting_urls"] = " | ".join(dict.fromkeys(have + extra))
-            for r in riders[id(lead)]:
-                dropped.append({**r, "stage": "resolve", "reason": "same_story_as (%s)" % (lead.get("title") or "")[:80]})
-    for c in looked:
-        if not c["url"]:
-            continue
-        if needs_text(c):
-            # No article found behind it: nothing to check the headline,
-            # date or evidence against, so it is not kept on a snippet.
-            dropped.append({**c, "stage": "resolve", "reason": "skipped_cap (article not read)" if exa.meter.capped
-                            else "no_article_text (article not found)"})
-            continue
-        resolved.append(c)
-    return validate(gem, acc, ready + resolved, since, dropped)
+    if left is not None:
+        for story in stories[left:]:
+            for c in story:
+                dropped.append({**c, "stage": "resolve", "reason": "skipped_limit (article not looked up)"})
+        stories = stories[:left]
+        exa.resolves_left = left - len(stories)
+
+    def log_copies(story, used, reason):
+        for c in story[used + 1:]:
+            dropped.append({**c, "stage": "resolve", "reason": reason})
+
+    kept = validate(gem, acc, ready, since, dropped) if ready else []
+    todo = [(story, 0) for story in stories]
+    while todo:
+        looked = pmap(lambda t: resolve(t[0][t[1]], exa, since), todo)
+        readable, again = [], []
+        for (story, i), c in zip(todo, looked):
+            if c["url"] and not needs_text(c):
+                readable.append((story, i, c))
+                continue
+            if c["url"]:
+                # No article found behind it: nothing to check the headline,
+                # date or evidence against, so it is not kept on a snippet.
+                dropped.append({**c, "stage": "resolve", "reason": "skipped_cap (article not read)"
+                                if exa.meter.capped else "no_article_text (article not found)"})
+            else:
+                dropped.append({**c, "stage": "resolve", "reason": "no_article_text (no link)"})
+            if i + 1 < len(story) and not exa.meter.capped:
+                again.append((story, i + 1))
+            else:
+                log_copies(story, i, "skipped_cap (article not read)" if exa.meter.capped
+                           else "same_story_as (%s), no copy could be read" % (c.get("title") or "")[:60])
+        start = len(dropped)
+        passed = validate(gem, acc, [c for _s, _i, c in readable], since, dropped) if readable else []
+        by_url = {norm_url(k["url"]): k for k in passed}
+        why = {norm_url(d.get("url") or ""): (d.get("reason") or "") for d in dropped[start:]}
+        for story, i, c in readable:
+            row = by_url.get(norm_url(c["url"]))
+            others = [o["url"] for j, o in enumerate(story) if j != i and o.get("url")]
+            if row is not None:
+                if others:
+                    have = [u for u in (row.get("supporting_urls") or "").split(" | ") if u]
+                    row["supporting_urls"] = " | ".join(dict.fromkeys(have + others))
+                # Kept until the page check: if this copy fails it, these are
+                # tried next (retry_backups).
+                row["_backups"] = story[i + 1:]
+                log_copies(story, i, "same_story_as (%s)" % (c.get("title") or "")[:80])
+                continue
+            reason = why.get(norm_url(c["url"]), "")
+            if reason.split(" (")[0] in STORY_REJECTIONS or i + 1 >= len(story):
+                log_copies(story, i, "same_story_as (%s), rejected: %s" % ((c.get("title") or "")[:60],
+                                                                           reason.split(" (")[0]))
+            else:
+                again.append((story, i + 1))
+        kept.extend(passed)
+        todo = again
+    return kept
 
 
 # How far the date an article gives may be from the row's before the row is
@@ -2007,7 +2090,8 @@ def confirm_old(gem: "Gemini", acc: dict, it: dict, year: str) -> bool:
         evidence=(it.get("evidence") or "")[:400], year=year), check=True)
     res = parse_json(text) or {}
     first = str(res.get("first_happened") or "")
-    return as_bool(res.get("same_occurrence")) is True and bool(re.match(r"(19|20)\d\d", first))         and first[:4] < it["event_date"][:4]
+    return as_bool(res.get("same_occurrence")) is True and bool(re.match(r"(19|20)\d\d", first)) \
+        and first[:4] < it["event_date"][:4]
 
 
 def headline_check(gem: Gemini, acc: dict, items: list[dict], dropped: list[dict]) -> list[dict]:
@@ -2164,6 +2248,56 @@ def page_check(exa: "Exa", items: list[dict], dropped: list[dict]) -> list[dict]
             dropped.append({**it, "title": it["headline"], "stage": "page_check",
                             "reason": "evidence_not_on_page"})
     return out
+
+
+# Failures after validation that are about one copy of a story (its page,
+# its link, the article behind it), so another outlet's copy may pass.
+COPY_FAILURES = ("headline_mismatch", "date_mismatch", "evidence_not_on_page", "broken")
+
+
+def final_checks(gem: "Gemini", exa: "Exa", acc: dict, rows: list[dict], dropped: list[dict],
+                 link_check: bool = True) -> list[dict]:
+    """The checks after validation: each row read against its own page
+    (headline_check), its evidence on the live page (page_check), its link."""
+    if not rows:
+        return []
+    rows = headline_check(gem, acc, rows, dropped)
+    rows = page_check(exa, rows, dropped)
+    if link_check and rows:
+        # A directly read row's link is the Google News link, whose check says
+        # nothing about the article: not checked (review of #119).
+        for k, status in zip(rows, pmap(lambda k: "google news link (article read)" if k.get("read_direct")
+                                         else check_link(k["url"]), rows)):
+            k["link_status"] = status
+        for k in [k for k in rows if k["link_status"].startswith("broken")]:
+            dropped.append({**k, "title": k["headline"], "stage": "link_check", "reason": k["link_status"]})
+        rows = [k for k in rows if not k["link_status"].startswith("broken")]
+    return rows
+
+
+def failed_on_copy(before: list[dict], after: list[dict], dropped: list[dict]) -> list[dict]:
+    """Rows dropped after validation for a reason about their copy, that have
+    other copies of their story to try."""
+    alive = {norm_url(k["url"]) for k in after}
+    why = {norm_url(d.get("url") or ""): str(d.get("reason") or "") for d in dropped
+           if d.get("stage") in ("headline_check", "page_check", "link_check")}
+    return [k for k in before if k.get("_backups") and norm_url(k["url"]) not in alive
+            and why.get(norm_url(k["url"]), "").split(" (")[0] in COPY_FAILURES]
+
+
+def retry_backups(gem: "Gemini", exa: "Exa", acc: dict, failed: list[dict], since: str,
+                  dropped: list[dict]) -> list[dict]:
+    """The other copies of stories whose kept copy failed on something about
+    that copy: looked up and validated like any candidate (the caller runs the
+    later checks). Their earlier "same story" entries are taken back."""
+    backups = [c for k in failed for c in k.get("_backups") or []]
+    if not backups:
+        return []
+    tried = {norm_url(c.get("url") or "") for c in backups}
+    dropped[:] = [d for d in dropped if not (d.get("stage") == "resolve"
+                                             and str(d.get("reason", "")).startswith("same_story_as")
+                                             and norm_url(d.get("url") or "") in tried)]
+    return check_and_validate(gem, exa, acc, backups, since, dropped)
 
 
 def check_link(url: str) -> str:
@@ -2873,21 +3007,12 @@ def fetch_account(acc: dict, args, out_root: Path, exa_key: str) -> dict:
     since = (now() - timedelta(days=WINDOW_DAYS)).date().isoformat()
     dropped: list[dict] = []
     started = time.time()
-    exa.resolves_left = getattr(args, "resolve_limit", RESOLVE_LIMIT)
+    limit = getattr(args, "resolve_limit", RESOLVE_LIMIT) or 0
+    exa.resolves_left = limit if limit > 0 else None      # 0: no limit
     # Last month's loaded rows: their links and headlines are not searched for
     # or paid for again, and with them only the recent days are searched.
-    known_urls, known_titles = set(), set()
-    history, _from = history_file(args, acc["account_slug"])
-    if history is not None:
-        for r in read_previous(history, since):
-            for u in [r.get("event_url") or ""] + (r.get("supporting_urls") or "").split(" | "):
-                if u:
-                    known_urls.add(norm_url(u))
-            if r.get("event_headline"):
-                known_titles.add(norm_title(r["event_headline"]))
-    search_since = since
-    if known_urls and not getattr(args, "full_year", False):
-        search_since = max(since, (now() - timedelta(days=RECENT_DAYS)).date().isoformat())
+    known_urls, known_titles, search_since, search_note = search_window(args, acc["account_slug"], since)
+    print("  %s searching from %s: %s" % (acc["account_slug"], search_since, search_note), flush=True)
 
     names = local_names(gem, acc)
     # The names it is known by, for the checks that ask whether a text names it.
@@ -2906,7 +3031,7 @@ def fetch_account(acc: dict, args, out_root: Path, exa_key: str) -> dict:
     if known_urls or known_titles:
         fresh = []
         for c in cands:
-            if norm_url(c["url"]) in known_urls or norm_title(c["title"]) in known_titles:
+            if norm_url(c["url"]) in known_urls or known_headline(c, known_titles):
                 known_skipped += 1
                 dropped.append({**c, "stage": "search", "reason": "already_in_history"})
             else:
@@ -2926,25 +3051,28 @@ def fetch_account(acc: dict, args, out_root: Path, exa_key: str) -> dict:
         extra = fallback(gem, exa, acc, names, empty_groups, search_since, args.max_results)
         known = {norm_url(k["url"]) for k in kept} | {norm_title(k["title"]) for k in kept}
         extra = [c for c in extra if not is_social(c["url"])
-                 and norm_url(c["url"]) not in known and norm_title(c["title"]) not in known]
+                 and norm_url(c["url"]) not in known and norm_title(c["title"]) not in known
+                 and norm_url(c["url"]) not in known_urls and not known_headline(c, known_titles)]
         new = check_and_validate(gem, exa, acc, extra, since, dropped)
         fallback_found = len(new)
         kept.extend(new)
 
-    # N1: headline, date and evidence read once more against the linked page.
-    kept = headline_check(gem, acc, kept, dropped)
-
-    # The evidence sentence must be on the linked page as it is today (PR
-    # review: the checks above read the search provider's copy).
-    kept = page_check(exa, kept, dropped)
-
-    # Links: only a page that is gone (404/410) drops the row.
-    if not args.skip_link_check:
-        for k, status in zip(kept, pmap(lambda k: check_link(k["url"]), kept)):
-            k["link_status"] = "google news link (article read)" if k.get("read_direct") else status
-        for k in [k for k in kept if k["link_status"].startswith("broken")]:
-            dropped.append({**k, "title": k["headline"], "stage": "link_check", "reason": k["link_status"]})
-        kept = [k for k in kept if not k["link_status"].startswith("broken")]
+    # N1: headline, date and evidence read once more against the linked page;
+    # the evidence sentence on the page as it is today (PR review); links
+    # (only a page that is gone, 404/410, drops a row). A story whose kept copy
+    # fails one of these on something about that copy is tried through its
+    # other copies (review of #119), a few rounds at most.
+    checked = final_checks(gem, exa, acc, kept, dropped, link_check=not args.skip_link_check)
+    before = kept
+    for _round in range(3):
+        failed = failed_on_copy(before, checked, dropped)
+        if not failed:
+            break
+        before = retry_backups(gem, exa, acc, failed, since, dropped)
+        checked = checked + final_checks(gem, exa, acc, before, dropped, link_check=not args.skip_link_check)
+    kept = checked
+    for k in kept:
+        k.pop("_backups", None)
 
     # Every row is checked above before any is handed over, so rows filed
     # under another account arrive verified.
@@ -2956,7 +3084,7 @@ def fetch_account(acc: dict, args, out_root: Path, exa_key: str) -> dict:
     kept = keep_group_news_that_covers(acc, kept, dropped, names)
 
     state = {"acc": acc, "meter": meter, "gem": gem, "since": since, "dropped": dropped, "kept": kept,
-             "search_since": search_since, "known_skipped": known_skipped,
+             "search_since": search_since, "search_note": search_note, "known_skipped": known_skipped,
              "names": names, "started": started, "found_counts": found_counts, "after_dedupe": after_dedupe,
              "after_triage": after_triage, "fallback_found": fallback_found, "shared_in": 0,
              "handoff": handoff}
@@ -2966,7 +3094,7 @@ def fetch_account(acc: dict, args, out_root: Path, exa_key: str) -> dict:
 
 FETCHED = "fetched.json"
 _STATE_KEYS = ("since", "dropped", "kept", "names", "found_counts", "after_dedupe", "after_triage",
-               "fallback_found", "handoff", "search_since", "known_skipped")
+               "fallback_found", "handoff", "search_since", "known_skipped", "search_note")
 
 
 def save_fetched(out_root: Path, state: dict) -> None:
@@ -2974,10 +3102,15 @@ def save_fetched(out_root: Path, state: dict) -> None:
     builds on it instead of paying for it again (third review, High 2)."""
     meter = state["meter"]
     data = {k: state.get(k) for k in _STATE_KEYS}
+    for key in ("dropped", "kept", "handoff"):
+        if isinstance(data.get(key), list):
+            data[key] = [{k: v for k, v in it.items() if k != "_backups"} if isinstance(it, dict) else it
+                         for it in data[key]]
     data["spent_usd"] = round(meter.total_usd(), 4)
     data["errors"] = list(meter.errors)
     data["skipped_cap"] = meter.skipped_cap
     data["capped"] = meter.capped
+    data["gemini_steps"] = meter.steps
     write_json(out_root / state["acc"]["account_slug"] / FETCHED, data)
 
 
@@ -2999,6 +3132,9 @@ def load_fetched(acc: dict, args, out_root: Path) -> dict | None:
     meter.errors = list(data.get("errors") or [])
     meter.skipped_cap = int(data.get("skipped_cap") or 0)
     meter.capped = bool(data.get("capped"))
+    steps = data.get("gemini_steps")
+    if isinstance(steps, dict):
+        meter.steps = {k: list(v) for k, v in steps.items() if isinstance(v, list) and len(v) == 4}
     names = data.get("names") or {"english": acc.get("search_name", ""), "local": []}
     acc = {**acc, "aliases": [names.get("english", ""), *(names.get("local") or []), acc.get("search_name", "")]}
     state = {k: data.get(k) for k in _STATE_KEYS}
@@ -3256,6 +3392,105 @@ def share_in_unit(states: list[dict]) -> None:
                 it.update({f: canon.get(f, "") for f in SHARED_FIELDS})
 
 
+def _read_json(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def history_run_day(args, slug: str, history: Path) -> str:
+    """The day the history file's run was made, or "" when it cannot be told:
+    the run's report (run_date), else its saved fetch (its 12-month window
+    starts WINDOW_DAYS before the run), else when it was loaded."""
+    folder = history.parent
+    day = iso_date(_read_json(folder / "report.json").get("run_date"))
+    if day:
+        return day
+    start = iso_date(_read_json(folder / FETCHED).get("since"))
+    if start:
+        return (datetime.fromisoformat(start) + timedelta(days=WINDOW_DAYS)).date().isoformat()
+    if args.state_dir:
+        state = _read_json(Path(args.state_dir) / (slug + ".json"))
+        if state.get("run") and state.get("run") == folder.parent.name:
+            return iso_date(state.get("loaded_at"))
+    return ""
+
+
+# Stories a run left unchecked: they are found again only by a full-year search.
+_UNFINISHED_REASONS = ("skipped_cap", "not_checked", "skipped_limit")
+
+
+def history_unfinished(history: Path) -> str:
+    """Why the history run may have left news unchecked, or "" (review of #119:
+    what it skipped is older than the next run's recent days)."""
+    rep_ = _read_json(history.parent / "report.json")
+    if not rep_:
+        return ""
+    if rep_.get("capped") == "yes" or rep_.get("searching_stopped_early") == "yes" \
+            or int(rep_.get("searches_skipped_at_cap") or 0) > 0:
+        return "the last run reached its cost cap"
+    if int(rep_.get("errors") or 0) > 0:
+        return "the last run had errors"
+    try:
+        reasons = json.loads(rep_.get("dropped_by_reason") or "{}")
+    except ValueError:
+        reasons = {}
+    # The report counts drops as "stage:reason" (review of #119).
+    if isinstance(reasons, dict) and any(str(k).split(":", 1)[-1].startswith(_UNFINISHED_REASONS)
+                                         for k in reasons):
+        return "the last run left stories unchecked"
+    return ""
+
+
+# A headline already carried is the same item only near its own date: "ANZ
+# cuts home loan rates" can be a new event next quarter (review of #119).
+KNOWN_HEADLINE_DAYS = 30
+
+
+def known_headline(c: dict, known_titles: set) -> bool:
+    title = norm_title(c.get("title") or "")
+    day = iso_date(c.get("published"))
+    return any(t == title and (not day or not d or _days_apart(day, d) <= KNOWN_HEADLINE_DAYS)
+               for t, d in known_titles)
+
+
+def search_window(args, slug: str, since: str) -> tuple[set, set, str, str]:
+    """(known links, known headlines, first day to search, why).
+
+    Only history rows that are carried over count (review of #119: rows of the
+    one-off export have no topic and are not carried, so they must not be
+    skipped as known, nor shorten the search). The whole year is searched when
+    there is no such row, when the history run's date is unknown, or when that
+    run left news unchecked; otherwise from the history run's date minus
+    HISTORY_MARGIN_DAYS."""
+    known_urls, known_titles = set(), set()
+    history, _from = history_file(args, slug)
+    if history is None:
+        return known_urls, known_titles, since, "whole year (no history)"
+    carried = [r for r in read_previous(history, since) if from_previous(r)["topic"]]
+    for r in carried:
+        for u in [r.get("event_url") or ""] + (r.get("supporting_urls") or "").split(" | "):
+            if u:
+                known_urls.add(norm_url(u))
+        if r.get("event_headline"):
+            known_titles.add((norm_title(r["event_headline"]), iso_date(r.get("event_date"))))
+    if not carried:
+        return known_urls, known_titles, since, "whole year (no validated rows in the history)"
+    if getattr(args, "full_year", False):
+        return known_urls, known_titles, since, "whole year (--full-year)"
+    unfinished = history_unfinished(history)
+    if unfinished:
+        return known_urls, known_titles, since, "whole year (%s)" % unfinished
+    day = history_run_day(args, slug, history)
+    if not day:
+        return known_urls, known_titles, since, "whole year (date of the last run unknown)"
+    start = (datetime.fromisoformat(day) - timedelta(days=HISTORY_MARGIN_DAYS)).date().isoformat()
+    return known_urls, known_titles, max(since, start), "since the last run (%s), less %d days" % (
+        day, HISTORY_MARGIN_DAYS)
+
+
 def history_file(args, slug: str) -> tuple[Path | None, str]:
     """The file the rolling 12 months are built on, and where it came from.
 
@@ -3334,8 +3569,13 @@ def finish_account(state: dict, args, out_root: Path) -> dict:
         "carried_from_previous": len(previous),
         "history_from": history_from,
         "previous_rows_ignored_unvalidated": ignored_previous,
-        "search_from": state.get("search_since", since),
-        "skipped_already_in_history": state.get("known_skipped", 0),
+        # A fetch saved before these fields existed has them as None (review).
+        # The day it was searched: a resumed account is finished later, and
+        # the next month must search from the search, not the finishing day.
+        "run_date": (datetime.fromisoformat(since) + timedelta(days=WINDOW_DAYS)).date().isoformat(),
+        "search_from": state.get("search_since") or since,
+        "search_window": state.get("search_note") or "",
+        "skipped_already_in_history": state.get("known_skipped") or 0,
         "rows_written": len(rows),
         "dropped_by_reason": json.dumps(dict(sorted(reasons.items(), key=lambda kv: -kv[1]))),
         "topic_groups_still_empty": ", ".join(g for g in TOPIC_GROUPS if g not in covered),
@@ -3464,12 +3704,14 @@ def main() -> None:
     ap.add_argument("--skip-link-check", action="store_true")
     ap.add_argument("--workers", type=int, default=5, help="accounts processed at the same time")
     ap.add_argument("--resolve-limit", type=int, default=RESOLVE_LIMIT,
-                    help="most Google News headlines looked up on Exa per account")
+                    help="most Google News stories looked up on Exa per account (0 = no limit)")
     ap.add_argument("--full-year", action="store_true",
                     help="search the whole 12 months even when the account has history")
     ap.add_argument("--cap-usd", type=float, default=COST_CAP_USD,
                     help="stop searching for an account once it has cost this much (0 = no cap)")
     args = ap.parse_args()
+    if args.resolve_limit < 0:
+        ap.error("--resolve-limit must be 0 (no limit) or more")
     # Local-language names (Japanese, Thai, Korean...) are printed; Windows
     # writes a redirected stdout in cp1252, which cannot encode them.
     for stream in (sys.stdout, sys.stderr):

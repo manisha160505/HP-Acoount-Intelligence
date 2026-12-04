@@ -346,7 +346,7 @@ def test_a_damaged_saved_fetch_does_not_stop_the_resume(tmp_path, monkeypatch):
 
 # --- cost cut (4 Dec 2026): a month with history searches only recent days -----------
 
-def test_a_second_month_searches_only_the_last_45_days_and_skips_known_links(tmp_path, monkeypatch):
+def test_a_second_month_searches_only_since_the_last_run_and_skips_known_links(tmp_path, monkeypatch):
     month1 = tmp_path / "run_1"
     SEARCH_SINCE.clear()
     _run_month(tmp_path, monkeypatch, month1, PARENT, CHILD)
@@ -355,7 +355,8 @@ def test_a_second_month_searches_only_the_last_45_days_and_skips_known_links(tmp
     SEARCH_SINCE.clear()
     reports, _rows = _run_month(tmp_path, monkeypatch, tmp_path / "run_2", PARENT, CHILD,
                                 extra=("--previous-run", str(month1)))
-    recent = (fetch.now() - fetch.timedelta(days=fetch.RECENT_DAYS)).date().isoformat()
+    # month 1 ran today: month 2 searches from its run date, less the margin
+    recent = (fetch.now() - fetch.timedelta(days=fetch.HISTORY_MARGIN_DAYS)).date().isoformat()
     topic_searches = [s_ for s_ in SEARCH_SINCE if s_]
     assert topic_searches and set(topic_searches) <= {recent, year_ago} and recent in topic_searches
     assert reports["ANZ_GROUP"]["search_from"] == recent

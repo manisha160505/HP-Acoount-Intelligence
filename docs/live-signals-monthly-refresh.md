@@ -34,6 +34,23 @@ export was never validated and is not carried over. That is deliberate. The
 empty-file guard above keeps an account with few new rows from losing its old
 file.
 
+### How far back each month searches
+
+- **With a history file** that has validated rows (rows this script wrote), the
+  month searches from the history run's date minus 7 days. That date is the run's
+  `run_date` in its `report.json` (older runs: worked out from `fetched.json`, or
+  the state file's `loaded_at`). So after a missed month the search reaches back
+  to the last loaded run, not just to recent weeks. Links and headlines already
+  in the carried rows are skipped.
+- **The whole year is searched** when there is no history; when the history has
+  no validated rows (for example the one-off export); when the history run's date
+  can't be told; when that run reached its cost cap, had errors, or left stories
+  unchecked (`skipped_cap`, `not_checked`, `skipped_limit`); or with `--full-year`.
+- **Not retried:** a headline whose article could not be found
+  (`no_article_text`) is not searched for again once it is older than the window.
+  Run with `--full-year` to search the whole year again.
+- Each account's `report.json` shows `search_from` and `search_window` (why).
+
 ## One-time setup on the VM
 
 1. Add `EXA_API_KEY=...` to the backend's `.env`.
