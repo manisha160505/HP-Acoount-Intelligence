@@ -2332,3 +2332,14 @@ def test_saved_fetches_never_carry_backup_copies(tmp_path):
     (tmp_path / "X").mkdir()
     fetch.save_fetched(tmp_path, state)
     assert "_backups" not in (tmp_path / "X" / fetch.FETCHED).read_text(encoding="utf-8")
+
+
+def test_the_pre_check_rejects_only_clear_cases():
+    # Batch test, 7 Dec 2026: the full rules on a headline alone rejected real
+    # stories (CIMB Niaga's delisting news) as not_relevant.
+    note = fetch.PRECHECK_NOTE
+    assert "Reject ONLY when the headline and snippet make it clear" in note
+    assert "KEEP it, even if it may fail the full rules later" in note
+    for reason in ("wrong_company", "parent_not_subsidiary", "old_event", "not_relevant"):
+        assert reason in note
+    assert '"id": "<the item\'s id exactly as given>"' in note and "ANSWER FORMAT IN PRE-CHECK MODE" in note

@@ -1424,9 +1424,19 @@ Return JSON: {{"items": [{{"n": <number>, "id": "<the item's id exactly as given
 # parent-only news, old events, off-topic - need no article text. In the first
 # test 151 of 211 candidates were rejected this way only after their text had
 # been looked up.
+# The pre-check judges a headline without its article. Review of #119 /
+# batch test (7 Dec 2026): with the full rules and "when in doubt, keep" it
+# rejected about 1 in 6 real stories as not_relevant (CIMB Niaga's delisting
+# news, both runs), and two runs disagreed on 15 of 387. With this rule: no
+# real story rejected, 4 disagreements; about 60% more go on to the full check.
 PRECHECK_NOTE = """
 
-PRE-CHECK MODE: the full article text is NOT available yet, only the headline, outlet, date and a snippet. Do not reject for missing text or for "unsupported". Reject only when the headline and snippet already show: wrong_company, parent_not_subsidiary, old_event, or not_relevant. When in doubt, keep.
+PRE-CHECK MODE: the full article text is NOT available yet, only the headline, outlet, date and a snippet. This is only a first filter: the full check, with the article, comes later and applies every rule above. Do not reject for missing text or for "unsupported". Reject ONLY when the headline and snippet make it clear:
+- wrong_company: it is about a different organisation (a similar name, another company);
+- parent_not_subsidiary: under the parent/subsidiary rules above, it is clearly not this account's news;
+- old_event: the headline itself shows an event from before the window;
+- not_relevant: ONLY when the headline is clearly not about this account doing or announcing something - it is about another company, an industry or market topic, share prices or analyst views, or a list of many companies.
+If the headline names this account (or its brand or a subsidiary) doing, announcing, launching, buying, selling, hiring, reporting results, being hit by an incident, or being the subject of a deal, plan or rumour, KEEP it, even if it may fail the full rules later. When unsure, keep.
 ANSWER FORMAT IN PRE-CHECK MODE (replaces the format above): only keep and reason, nothing else -
 {"items": [{"n": <number>, "id": "<the item's id exactly as given>", "keep": true/false, "reason": "<only if keep is false>"}]}"""
 
