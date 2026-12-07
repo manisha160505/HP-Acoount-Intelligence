@@ -44,14 +44,19 @@ file.
   in the carried rows are skipped.
 - **The whole year is searched** when there is no history; when the history has
   no validated rows (for example the one-off export); when the history run's date
-  can't be told; when that run reached its cost cap, had errors, or left stories
-  unchecked (`skipped_cap`, `not_checked`, `skipped_limit`); or with `--full-year`.
+  can't be told; or with `--full-year`.
+- **The last run's window is searched again** (from that run's own start) when it
+  reached its cost cap or search share, had errors, or left stories unchecked
+  (`skipped_cap`, `not_checked`, `skipped_limit`). A month that was itself such a
+  second try isn't tried a third time.
 - **Not retried:** a story dropped once (article not found yet, date not
   confirmed, a consent page, indexed late) is not looked at again once it is
   older than the window. To give such stories another chance, set
-  `LIVE_SIGNALS_FULL_YEAR_MONTHS="1 4 7 10"` in the env file: in those months
-  every account searches the whole year (that month costs more, about as much
-  as the first month). Off by default.
+  `LIVE_SIGNALS_FULL_YEAR_MONTHS="1 4 7 10"` (or `1,4,7,10`) in the env file:
+  in those months every account searches the whole year. Each such month costs
+  about as much as the first month (USD 200–220), so four a year add roughly
+  USD 25–30 a month on average. Off by default; a value that isn't a month stops
+  the run with an error.
 - **Fallback search:** Google Search through Gemini runs only for topic groups
   with no news at all in the 12 months, counting the rows carried from history.
 - Each account's `report.json` shows `search_from` and `search_window` (why).

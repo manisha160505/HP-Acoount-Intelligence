@@ -2115,7 +2115,8 @@ def test_an_unknown_date_or_an_unfinished_last_run_searches_the_whole_year(tmp_p
                     "dropped_by_reason": json.dumps({"validate:not_checked (model error after retr": 1})}):
         args = _history(tmp_path / str(len(str(report))), [VALID], report=report)
         _u, _t, start, why = fetch.search_window(args, "ACC", SINCE)
-        assert start == SINCE and why.startswith("whole year"), report
+        # No start recorded for that run: searched again from the 12-month start.
+        assert start == SINCE and why.startswith(("whole year", fetch.RETRY_NOTE)), report
 
 
 # --- review of #119: copies of a story are backups until one passes -----------------------
@@ -2277,13 +2278,16 @@ def test_the_page_check_of_a_directly_read_row_matches_the_address_asked_for(tmp
     assert fetch.page_check(exa, [row], [])[0]["page_check"] == "evidence on page"
 
 
-def test_the_first_filter_and_pre_check_use_the_usual_model_by_default():
+def test_the_first_filter_and_pre_check_use_the_usual_model_by_default(monkeypatch):
     # Review of #119: Flash-Lite rejected real news there; it is only used if set.
-    if not os.environ.get("LIVE_SIGNALS_TRIAGE_MODEL"):
-        assert fetch.TRIAGE_MODEL == ""
+    if os.environ.get("LIVE_SIGNALS_TRIAGE_MODEL"):
+        pytest.skip("LIVE_SIGNALS_TRIAGE_MODEL is set in this environment")
+    assert fetch.TRIAGE_MODEL == ""
     gem = fetch.Gemini.__new__(fetch.Gemini)
     gem.settings = SimpleNamespace(_google_model=lambda name: "google/" + name)
-    assert gem.triage_model() == fetch.TRIAGE_MODEL.strip()
+    assert gem.triage_model() == ""
+    monkeypatch.setattr(fetch, "TRIAGE_MODEL", "gemini-2.5-flash-lite")
+    assert gem.triage_model() == "google/gemini-2.5-flash-lite"
 
 
 def _final(exa, rows, dropped, gem=None):
@@ -2385,3 +2389,38 @@ def test_a_row_dated_on_the_cutoff_day_is_carried(tmp_path):
                     report={"run_date": _days_ago(30)})
     history, _ = fetch.history_file(args, "ACC")
     assert [r["event_url"] for r in fetch.read_previous(history, SINCE)] == ["https://a.com/1"]
+
+
+
+# --- independent review of #119 (round 3) --------------------------------------------------
+
+def test_an_unfinished_last_run_is_searched_again_from_its_own_start_once(tmp_path):
+    report = {"run_date": _days_ago(30), "capped": "no", "searches_skipped_at_cap": 4,
+              "search_from": _days_ago(70), "search_window": "since the last run (...)"}
+    args = _history(tmp_path, [VALID], report=report)
+    _u, _t, start, why = fetch.search_window(args, "ACC", SINCE)
+    assert start == _days_ago(70) and why.startswith(fetch.RETRY_NOTE)
+    # That month was itself the second try: the next one is a normal month.
+    again = _history(tmp_path / "next", [VALID], report={**report, "search_window": why})
+    _u, _t, start, why = fetch.search_window(again, "ACC", SINCE)
+    assert start == _days_ago(30 + fetch.HISTORY_MARGIN_DAYS) and why.startswith("since the last run")
+
+
+def test_an_older_run_without_a_report_is_judged_by_its_saved_fetch(tmp_path):
+    args = _history(tmp_path, [VALID], fetched={"since": _days_ago(fetch.WINDOW_DAYS + 30), "skipped_cap": 3})
+    assert fetch.history_unfinished(fetch.history_file(args, "ACC")[0]) == "the last run reached its cost cap"
+
+
+def test_page_titles_lose_up_to_two_outlet_or_section_suffixes():
+    assert fetch.title_variants("マツダ、新拠点を新設：日本経済新聞")[-1] == "マツダ、新拠点を新設"
+    assert fetch.title_variants("Bank names CEO | Business | The Guardian")[-1] == "Bank names CEO"
+    jp = {**GN, "title": "マツダ、広島に部品輸出拠点を新設 - 日本経済新聞"}
+    assert fetch.read_is_the_article(jp, {"title": "マツダ、広島に部品輸出拠点を新設：日本経済新聞",
+                                          "text": "本文" * 200})
+
+
+def test_a_model_error_does_not_pay_for_the_next_copy(offline):
+    a, b, page = _copies()
+    exa = _PagesExa({a["url"]: page, b["url"]: page})
+    kept, _dropped = _run([a, b], exa, {a["url"]: {"keep": False, "reason": "not_checked (model error)"}})
+    assert kept == [] and exa.reads == [a["url"]]
