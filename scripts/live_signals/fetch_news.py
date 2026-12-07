@@ -84,6 +84,7 @@ for _src in (os.environ.get("LIVE_SIGNALS_BACKEND_SRC", ""), REPO / "hp-backend"
         break
 
 from hp_news_keywords import PERIPHERAL_AREAS, area_keywords  # noqa: E402
+import gemini_batch  # noqa: E402
 
 HTTP_TIMEOUT = 45
 WINDOW_DAYS = 365
@@ -818,6 +819,11 @@ class Meter:
         self.pro_out = 0
         self.lite_in = 0
         self.lite_out = 0
+        # Gemini batch mode: answers priced at half the list price.
+        self.batch_in = 0
+        self.batch_out = 0
+        self.batch_calls = 0
+        self.batch_wait_s = 0.0
         # Gemini per pipeline step: {step: [calls, tokens in, tokens out, USD]}.
         self.steps: dict[str, list] = {}
         self.skipped_cap = 0
@@ -880,7 +886,12 @@ class Meter:
     def gemini_usd(self) -> float:
         return (self.gemini_in * GEMINI_IN_PER_M + self.gemini_out * GEMINI_OUT_PER_M
                 + self.pro_in * PRO_IN_PER_M + self.pro_out * PRO_OUT_PER_M
-                + self.lite_in * LITE_IN_PER_M + self.lite_out * LITE_OUT_PER_M) / 1e6
+                + self.lite_in * LITE_IN_PER_M + self.lite_out * LITE_OUT_PER_M) / 1e6 \
+            + self.batch_usd()
+
+    def batch_usd(self) -> float:
+        return (self.batch_in * GEMINI_IN_PER_M + self.batch_out * GEMINI_OUT_PER_M) / 1e6 \
+            * gemini_batch.BATCH_PRICE_SHARE
 
     def grounded_usd(self) -> float:
         return self.grounded_calls * GROUNDED_PER_1K / 1000
@@ -1229,6 +1240,56 @@ class Gemini:
         self.client = get_openai_client()
         if self.client is None:
             raise SystemExit("No Gemini key configured in hp-backend settings")
+
+    def _json_plain(self, request: tuple[str, str, str]) -> dict | None:
+        system, user, model = request
+        return self.json(system, user, model=model) if model else self.json(system, user)
+
+    def json_many(self, requests: list[tuple[str, str, str]]) -> list[dict | None]:
+        """(system, user, model) each. With batch mode on, sent with every
+        other account's in one batch job (half price); an answer the batch did
+        not give, or that is not JSON, is asked again as a normal call."""
+        broker = getattr(self, "batch", None)
+        if broker is None or self.meter.at_hard_cap():
+            return pmap(self._json_plain, requests, workers=GEMINI_PARALLEL)
+        # The cost cap per request (#120 review): only the requests the cap
+        # still allows, by an estimate of their cost, go into the batch; the
+        # rest are asked the usual way, which stops at the cap.
+        room = (self.meter.cap_usd - self.meter.total_usd()) if self.meter.cap_usd else float("inf")
+        batched = []
+        for i, (s_, u, _m) in enumerate(requests):
+            est = ((len(s_) + len(u)) / 4 * GEMINI_IN_PER_M + 1500 * GEMINI_OUT_PER_M) / 1e6 \
+                * gemini_batch.BATCH_PRICE_SHARE
+            if est > room:
+                break
+            room -= est
+            batched.append(i)
+        models = [requests[i][2] or self.settings.chat_model for i in batched]
+        answers = broker.ask([(m, requests[i][0], requests[i][1]) for m, i in zip(models, batched)])
+        got_by = dict(zip(batched, answers))
+        out: list[dict | None] = [None] * len(requests)
+        again = []
+        waited = 0.0
+        for i, (system, _user, _model) in enumerate(requests):
+            got = got_by.get(i)
+            parsed = parse_json(got["text"]) if got else None
+            if got and not got.get("paid"):
+                # An answer saved earlier (a restart, or another account's
+                # identical request) was paid for then.
+                waited = max(waited, float(got.get("waited_s") or 0))
+                tin, tout = int(got.get("tokens_in") or 0), int(got.get("tokens_out") or 0)
+                usd = (tin * GEMINI_IN_PER_M + tout * GEMINI_OUT_PER_M) / 1e6 * gemini_batch.BATCH_PRICE_SHARE
+                self.meter.add(gemini_calls=1, batch_calls=1, batch_in=tin, batch_out=tout)
+                if hasattr(self.meter, "step"):
+                    self.meter.step(gemini_step(system), tin, tout, usd)
+            if parsed:
+                out[i] = parsed
+            else:
+                again.append(i)
+        self.meter.add(batch_wait_s=waited)
+        for i, res in zip(again, pmap(lambda i: self._json_plain(requests[i]), again, workers=GEMINI_PARALLEL)):
+            out[i] = res
+        return out
 
     def triage_model(self) -> str:
         """The first filter's model if one is set, named the way the provider
@@ -1693,8 +1754,38 @@ def metadata_date_suspect(c: dict, run_date: str) -> bool:
     return published >= recent
 
 
+def gemini_many(gem, requests: list[tuple[str, str, str]]) -> list[dict | None]:
+    """Several JSON requests at once: through gem.json_many when the client
+    has it (batch mode), else one normal call each."""
+    if hasattr(gem, "json_many"):
+        return gem.json_many(requests)
+    return [gem.json(s_, u, model=m) if m else gem.json(s_, u) for s_, u, m in requests]
+
+
+# The day the run started, written into the prompts that say "Today". A run
+# resumed on a later day sends the same prompts, so the answers saved for them
+# are used and no batch is sent twice (#120 review). Set by main().
+RUN_DAY: list = []
+
+
+def run_day() -> str:
+    return RUN_DAY[0] if RUN_DAY else now().date().isoformat()
+
+
+def window_start() -> str:
+    """The first day of the 12 months, counted from the run's own day."""
+    return (datetime.fromisoformat(run_day()) - timedelta(days=WINDOW_DAYS)).date().isoformat()
+
+
+def _judge_user(acc: dict, batch: list[dict]) -> str:
+    return account_brief(acc) + "\nToday (UTC): %s\n\nItems:\n" % run_day() + items_json(
+        [{"n": i, "url": c["url"], "headline": c["title"], "outlet": c["publisher"],
+          "published_metadata_may_be_wrong": c["published"] or "unknown",
+          "article_text": (c.get("text") or "(no article text available)")[:2500]} for i, c in enumerate(batch)])
+
+
 def _judge(gem: Gemini, system: str, acc: dict, batch: list[dict], model: str = "") -> dict[int, dict]:
-    user = account_brief(acc) + "\nToday (UTC): %s\n\nItems:\n" % now().date().isoformat() + items_json(
+    user = account_brief(acc) + "\nToday (UTC): %s\n\nItems:\n" % run_day() + items_json(
         [{"n": i, "url": c["url"], "headline": c["title"], "outlet": c["publisher"],
           "published_metadata_may_be_wrong": c["published"] or "unknown",
           "article_text": (c.get("text") or "(no article text available)")[:2500]} for i, c in enumerate(batch)])
@@ -1733,7 +1824,7 @@ Return JSON: {"items": [{"n": <number>, "id": "<the row's id>", "evidence": "<se
 
 
 def validate(gem: Gemini, acc: dict, cands: list[dict], cutoff: str, dropped: list[dict],
-             precheck: bool = False) -> list[dict]:
+             precheck: bool = False, batched: bool = False) -> list[dict]:
     """Full validation, or with precheck=True a first pass on the headline and
     snippet that returns the surviving candidates unchanged."""
     system = VALIDATE_SYSTEM.format(cutoff=cutoff, topics=", ".join(PERIPHERAL_AREAS))
@@ -1756,10 +1847,19 @@ def validate(gem: Gemini, acc: dict, cands: list[dict], cutoff: str, dropped: li
         # validation form it filled in for every headline), on the first
         # filter's model. The full validation of every kept item is unchanged.
         lite = gem.triage_model() if precheck and hasattr(gem, "triage_model") else ""
-        for ids, got in pmap(lambda ids: (ids, _judge(gem, system, acc, [cands[i] for i in ids], lite)),
-                             chunks, workers=GEMINI_PARALLEL):
-            for local, v in got.items():
-                verdicts[ids[local]] = v
+        if batched and not precheck and size == batch_size and getattr(gem, "batch", None) is not None:
+            # Batch mode: the first round in the run's batch; what it misses
+            # or mixes up is asked again below as normal calls.
+            answers = gemini_many(gem, [(system + UNTRUSTED, _judge_user(acc, [cands[i] for i in ids]), "")
+                                        for ids in chunks])
+            for ids, res in zip(chunks, answers):
+                for local, v in _echoed(res, [cands[i] for i in ids]).items():
+                    verdicts[ids[local]] = v
+        else:
+            for ids, got in pmap(lambda ids: (ids, _judge(gem, system, acc, [cands[i] for i in ids], lite)),
+                                 chunks, workers=GEMINI_PARALLEL):
+                for local, v in got.items():
+                    verdicts[ids[local]] = v
         todo = [i for i in todo if i not in verdicts]
         if precheck:
             break  # an unchecked candidate still gets the full validation
@@ -2020,7 +2120,8 @@ def reason_code(reason: str) -> str:
 
 
 def check_and_validate(gem: Gemini, exa: Exa, acc: dict, cands: list[dict], since: str,
-                       dropped: list[dict], stories_in: list[list[dict]] | None = None) -> list[dict]:
+                       dropped: list[dict], batched: bool = False,
+                       stories_in: list[list[dict]] | None = None) -> list[dict]:
     """Candidates without article text are pre-checked on what is known, and
     only the survivors are looked up (an Exa call each) before the full check.
 
@@ -2058,8 +2159,11 @@ def check_and_validate(gem: Gemini, exa: Exa, acc: dict, cands: list[dict], sinc
         for c in story[used + 1:]:
             dropped.append({**c, "stage": "resolve", "reason": reason})
 
-    kept = validate(gem, acc, ready, since, dropped) if ready else []
-    todo = [(story, 0) for story in stories]
+    # Articles already in hand go in the first round with the first copies
+    # looked up: one full validation round (batch mode: one batch).
+    kept: list[dict] = []
+    todo = [([c], 0) for c in ready] + [(story, 0) for story in stories]
+    first = True
     while todo:
         looked = pmap(lambda t: resolve(t[0][t[1]], exa, since), todo)
         readable, again = [], []
@@ -2082,7 +2186,9 @@ def check_and_validate(gem: Gemini, exa: Exa, acc: dict, cands: list[dict], sinc
                 log_copies(story, i, "skipped_cap (article not read)" if exa.meter.capped
                            else "same_story_as (%s), not tried, copy limit reached" % (c.get("title") or "")[:60])
         start = len(dropped)
-        passed = validate(gem, acc, [c for _s, _i, c in readable], since, dropped) if readable else []
+        passed = validate(gem, acc, [c for _s, _i, c in readable], since, dropped,
+                          batched=batched and first) if readable else []
+        first = False
         by_url = {norm_url(k["url"]): k for k in passed}
         why = {norm_url(d.get("url") or ""): (d.get("reason") or "") for d in dropped[start:]}
         for story, i, c in readable:
@@ -2127,6 +2233,28 @@ OLD_SCREEN_SYSTEM = """For each numbered news row, answer one question from your
 Return JSON: {"items": [{"n": <number>, "id": "<the row's id>", "re_report_of_year": "YYYY or empty"}]}"""
 
 
+def _old_screen_requests(acc: dict, items: list[dict], passes: int = 2) -> list[tuple[int, list[dict], tuple]]:
+    """The old-event screen's requests: (first row, rows, (system, user))."""
+    out = []
+    for _ in range(passes):
+        for start in range(0, len(items), 15):
+            part = items[start:start + 15]
+            out.append((start, part, (OLD_SCREEN_SYSTEM + UNTRUSTED, account_brief(acc) + "\n\nRows:\n" + items_json(
+                [{"n": j, "url": it["url"], "headline": it["headline"], "event_date": it["event_date"],
+                  "evidence": (it.get("evidence") or "")[:300]} for j, it in enumerate(part)]))))
+    return out
+
+
+def _old_screen_found(requests: list, answers: list) -> dict[int, str]:
+    found: dict[int, str] = {}
+    for (start, part, _r), res in zip(requests, answers):
+        for n, v in _echoed(res, part).items():
+            year = str(v.get("re_report_of_year") or "").strip()
+            if re.fullmatch(r"(19|20)\d\d", year):
+                found.setdefault(start + n, year)
+    return found
+
+
 def old_event_screen(gem: "Gemini", acc: dict, items: list[dict], passes: int = 2) -> dict[int, str]:
     """Rows that may re-report an event from an earlier year: a wide, cheap
     screen (Gemini's memory, asked twice - one answer flagged a 2026 repost
@@ -2158,7 +2286,8 @@ def confirm_old(gem: "Gemini", acc: dict, it: dict, year: str) -> bool:
         and first[:4] < it["event_date"][:4]
 
 
-def headline_check(gem: Gemini, acc: dict, items: list[dict], dropped: list[dict]) -> list[dict]:
+def headline_check(gem: Gemini, acc: dict, items: list[dict], dropped: list[dict],
+                   batched: bool = False) -> list[dict]:
     """N1: every kept row, read once more against the text of its own link.
 
     A row whose link is about another story is dropped - only when a second,
@@ -2168,13 +2297,15 @@ def headline_check(gem: Gemini, acc: dict, items: list[dict], dropped: list[dict
     the model only reads the date, the comparison is done here (it used to
     flag one-day gaps between an event and its report). A model failure
     keeps the row (F5)."""
+    def request(ids):
+        return CHECK_SYSTEM + UNTRUSTED, account_brief(acc) + "\n\nRows:\n" + items_json(
+            [{"n": n, "url": items[i]["url"], "headline": items[i]["headline"], "event_date": items[i]["event_date"],
+              "evidence": items[i]["evidence"], "linked_article_text": (items[i].get("text") or "")[:3500]}
+             for n, i in enumerate(ids)])
+
     def ask(ids):
-        batch = [items[i] for i in ids]
-        res = gem.json(CHECK_SYSTEM + UNTRUSTED, account_brief(acc) + "\n\nRows:\n" + items_json(
-            [{"n": n, "url": it["url"], "headline": it["headline"], "event_date": it["event_date"],
-              "evidence": it["evidence"], "linked_article_text": (it.get("text") or "")[:3500]}
-             for n, it in enumerate(batch)]))
-        return ids, _echoed(res, batch)
+        res = gem.json(*request(ids))
+        return ids, _echoed(res, [items[i] for i in ids])
 
     def run(todo, sizes):
         got_all: dict[int, dict] = {}
@@ -2187,7 +2318,21 @@ def headline_check(gem: Gemini, acc: dict, items: list[dict], dropped: list[dict
                 break
         return got_all
 
-    verdicts = run(list(range(len(items))), (5, 1))
+    screened = None
+    if batched and getattr(gem, "batch", None) is not None and items:
+        # Batch mode: the first round and both old-event passes in the run's
+        # batch; rows it missed or mixed up are asked again one by one.
+        chunks = [list(range(k, min(k + 5, len(items)))) for k in range(0, len(items), 5)]
+        old = _old_screen_requests(acc, items)
+        answers = gemini_many(gem, [(*request(ids), "") for ids in chunks] + [(*r, "") for _start, _part, r in old])
+        verdicts = {}
+        for ids, res in zip(chunks, answers[:len(chunks)]):
+            for n, v in _echoed(res, [items[i] for i in ids]).items():
+                verdicts[ids[n]] = v
+        verdicts.update(run([i for i in range(len(items)) if i not in verdicts], (1,)))
+        screened = _old_screen_found(old, answers[len(chunks):])
+    else:
+        verdicts = run(list(range(len(items))), (5, 1))
     # v4 reading: opinion pieces and advice notices were kept although the
     # rules exclude them; asked here per row, and confirmed like a mismatch.
     doubtful = [i for i, v in verdicts.items()
@@ -2204,7 +2349,8 @@ def headline_check(gem: Gemini, acc: dict, items: list[dict], dropped: list[dict
     # and not a later step (v4 check: a 2026 customer move after a 2022
     # merger was flagged by the first question).
     checked = set(verdicts)  # rows the model actually answered for
-    screened = old_event_screen(gem, acc, items)
+    if screened is None:
+        screened = old_event_screen(gem, acc, items)
     for i in range(len(items)):
         v = verdicts.setdefault(i, {})
         year = str(v.get("first_happened_year") or "").strip()
@@ -2320,12 +2466,12 @@ COPY_FAILURES = ("headline_mismatch", "date_mismatch", "evidence_not_on_page", "
 
 
 def final_checks(gem: "Gemini", exa: "Exa", acc: dict, rows: list[dict], dropped: list[dict],
-                 link_check: bool = True) -> list[dict]:
+                 link_check: bool = True, batched: bool = False) -> list[dict]:
     """The checks after validation: each row read against its own page
     (headline_check), its evidence on the live page (page_check), its link."""
     if not rows:
         return []
-    rows = headline_check(gem, acc, rows, dropped)
+    rows = headline_check(gem, acc, rows, dropped, batched=batched)
     rows = page_check(exa, rows, dropped)
     if link_check and rows:
         # A directly read row's link is the Google News link, whose check says
@@ -3061,7 +3207,19 @@ def from_previous(r: dict) -> dict:
 
 def fetch_account(acc: dict, args, out_root: Path, exa_key: str) -> dict:
     """Search, check and link-check one account's news. Returns the state that
-    share_in_unit() and finish_account() complete."""
+    share_in_unit() and finish_account() complete. In batch mode the account
+    is one of the run's batch members while it runs."""
+    broker = getattr(args, "batch_broker", None)
+    if broker is None:
+        return _fetch_account(acc, args, out_root, exa_key)
+    broker.join()
+    try:
+        return _fetch_account(acc, args, out_root, exa_key)
+    finally:
+        broker.leave()
+
+
+def _fetch_account(acc: dict, args, out_root: Path, exa_key: str) -> dict:
     meter = Meter()
     meter.cap_usd = args.cap_usd
     acc_dir = out_root / acc["account_slug"]
@@ -3069,7 +3227,10 @@ def fetch_account(acc: dict, args, out_root: Path, exa_key: str) -> dict:
     raw = acc_dir / "raw"
     exa = Exa(exa_key, meter, raw)
     gem = Gemini(meter)
-    since = (now() - timedelta(days=WINDOW_DAYS)).date().isoformat()
+    gem.batch = getattr(args, "batch_broker", None)
+    # From the run's own day: the validation prompt carries this cutoff, and a
+    # run resumed on a later day must send the same prompts (#120 review).
+    since = window_start()
     dropped: list[dict] = []
     started = time.time()
     limit = getattr(args, "resolve_limit", RESOLVE_LIMIT) or 0
@@ -3107,7 +3268,7 @@ def fetch_account(acc: dict, args, out_root: Path, exa_key: str) -> dict:
     after_triage = len(cands)
     print("  %s candidates %s -> %d unique -> %d after triage" % (acc["account_slug"], found_counts, after_dedupe, after_triage), flush=True)
 
-    kept = check_and_validate(gem, exa, acc, cands, since, dropped)
+    kept = check_and_validate(gem, exa, acc, cands, since, dropped, batched=True)
 
     # A topic group with news already carried from history is covered: the
     # paid fallback search is only for groups with nothing in the 12 months
@@ -3151,7 +3312,7 @@ def fetch_account(acc: dict, args, out_root: Path, exa_key: str) -> dict:
     # (only a page that is gone, 404/410, drops a row). A story whose kept copy
     # fails one of these on something about that copy is tried through its
     # other copies (review of #119), a few rounds at most.
-    checked = final_checks(gem, exa, acc, kept, dropped, link_check=not args.skip_link_check)
+    checked = final_checks(gem, exa, acc, kept, dropped, link_check=not args.skip_link_check, batched=True)
     before = kept
     for _round in range(3):
         failed = failed_on_copy(before, checked, dropped)
@@ -3711,9 +3872,12 @@ def finish_account(state: dict, args, out_root: Path) -> dict:
         "exa_usd": round(meter.exa_usd, 4),
         "rss_calls": meter.rss_calls,
         "gemini_calls": meter.gemini_calls,
-        "gemini_tokens_in": meter.gemini_in,
-        "gemini_tokens_out": meter.gemini_out,
+        "gemini_tokens_in": meter.gemini_in + meter.batch_in,
+        "gemini_tokens_out": meter.gemini_out + meter.batch_out,
         "gemini_usd": round(meter.gemini_usd(), 4),
+        "gemini_batch_calls": meter.batch_calls,
+        "gemini_batch_usd": round(meter.batch_usd(), 4),
+        "batch_wait_minutes": round(meter.batch_wait_s / 60, 1),
         "gemini_by_step": {k: {"calls": v[0], "tokens_in": v[1], "tokens_out": v[2], "usd": round(v[3], 4)}
                            for k, v in sorted(getattr(meter, "steps", {}).items(), key=lambda kv: -kv[1][3])},
         "grounded_calls": meter.grounded_calls,
@@ -3807,6 +3971,69 @@ def read_accounts(path: Path) -> list[dict]:
     return rows
 
 
+def env_setting(name: str) -> str:
+    """A setting from the environment, else from the .env files the
+    platform's own settings read (the repository's and the backend's)."""
+    value = os.environ.get(name, "").strip()
+    if value:
+        return value
+    try:
+        from app.config.settings import ENV_FILES
+    except ImportError:
+        return ""
+    for path in ENV_FILES:
+        try:
+            lines = Path(path).read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            key, sep, val = line.strip().partition("=")
+            if sep and key.strip() == name and val.strip():
+                return val.strip().strip("\"'")
+    return ""
+
+
+def make_batch_broker(args, out_root: Path):
+    """The run's batch broker, or None (batch mode off, or its setup missing:
+    then the run uses normal calls, and says so)."""
+    mode = (args.batch or "off").strip().lower()
+    if mode in ("", "off", "none"):
+        return None
+    from app.config.settings import settings
+    try:
+        if mode != "vertex":
+            raise RuntimeError("unknown batch mode %r (off, vertex)" % mode)
+        location = env_setting("LIVE_SIGNALS_BATCH_LOCATION") or (
+            settings.VERTEX_LOCATION if (settings.VERTEX_LOCATION or "global") != "global" else "us-central1")
+        backend = gemini_batch.VertexBatchBackend(
+            env_setting("LIVE_SIGNALS_BATCH_PROJECT") or settings.VERTEX_PROJECT.strip(), location.strip(),
+            env_setting("LIVE_SIGNALS_BATCH_BUCKET"), settings.GEMINI_THINKING_BUDGET, run=out_root.name)
+    except Exception as exc:  # noqa: BLE001 - the month must still run
+        print("WARNING: batch mode %s not available (%s); using normal calls" % (mode, exc), flush=True)
+        return None
+    store = gemini_batch.BatchStore(out_root / "_batches")
+    broker = gemini_batch.BatchBroker(backend, store, slots=max(1, args.workers),
+                                      timeout_s=args.batch_timeout_hours * 3600, poll_s=args.batch_poll_seconds,
+                                      max_wait_s=getattr(args, "batch_max_wait_minutes", 10) * 60)
+    try:
+        broker.recover()
+    except Exception as exc:  # noqa: BLE001 - the month must still run
+        print("WARNING: batch recovery failed (%s); using normal calls" % exc, flush=True)
+        broker.disabled = True
+    return broker
+
+
+def write_batch_report(out_root: Path, broker) -> None:
+    """Each batch of this run: requests, answered, sent to normal calls, how
+    long it took (also in _batches/jobs.json with its id)."""
+    broker.close()
+    write_json(out_root / "batch_report.json", broker.batches)
+    for b in broker.batches:
+        print("  batch %s: %s requests, %s answered, %s by normal calls, %s min (%s)" % (
+            (b.get("job") or "-").split("/")[-1], b.get("requests"), b.get("answered"), b.get("fallback"),
+            b.get("minutes"), b.get("state")), flush=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     pick = ap.add_mutually_exclusive_group(required=True)
@@ -3829,6 +4056,16 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=5, help="accounts processed at the same time")
     ap.add_argument("--resolve-limit", type=int, default=RESOLVE_LIMIT,
                     help="most Google News stories looked up on Exa per account (0 = no limit)")
+    ap.add_argument("--batch", default=env_setting("LIVE_SIGNALS_BATCH") or "off",
+                    help="Gemini batch mode for the full validation and the headline check: off or vertex "
+                         "(LIVE_SIGNALS_BATCH_BUCKET, _LOCATION, _PROJECT; the VM's service account)")
+    ap.add_argument("--batch-timeout-hours", type=float,
+                    default=float(env_setting("LIVE_SIGNALS_BATCH_TIMEOUT_HOURS") or 6),
+                    help="a batch not done after this long is cancelled and sent as normal calls")
+    ap.add_argument("--batch-max-wait-minutes", type=float,
+                    default=float(env_setting("LIVE_SIGNALS_BATCH_MAX_WAIT_MINUTES") or 10),
+                    help="a batch goes without the accounts still working once no account has done anything for this long")
+    ap.add_argument("--batch-poll-seconds", type=float, default=30.0)
     ap.add_argument("--full-year", action="store_true",
                     help="search the whole 12 months even when the account has history")
     ap.add_argument("--cap-usd", type=float, default=COST_CAP_USD,
@@ -3859,9 +4096,20 @@ def main() -> None:
     out_root = Path(args.out) if args.out else REPO / "live_signals_runs" / now().strftime("run_%Y%m%dT%H%M%SZ")
     out_root.mkdir(parents=True, exist_ok=True)
     print("Writing to %s" % out_root, flush=True)
+    day_file = out_root / "run_day.txt"
+    try:
+        day = iso_date(day_file.read_text(encoding="utf-8").strip())
+    except OSError:
+        day = ""
+    if not day:
+        day = now().date().isoformat()
+        day_file.write_text(day, encoding="utf-8")
+    RUN_DAY[:] = [day]
 
     reports: list[dict] = []
     lock = threading.Lock()
+    broker = make_batch_broker(args, out_root)
+    args.batch_broker = broker          # read by each account's fetch
 
     counter = [0]
 
@@ -3904,17 +4152,27 @@ def main() -> None:
                 state["kept"].append({**it, "belongs_to": "account", "about_account": "", "shared_from": other})
                 state["shared_in"] = state.get("shared_in", 0) + 1
 
+    def fetch_one(acc):
+        with lock:
+            counter[0] += 1
+            print("[%d/%d] %s (%s)" % (counter[0], len(accounts), acc["display_name"], acc["country"]), flush=True)
+        try:
+            reused = load_fetched(acc, args, out_root) if args.resume else None
+            return reused or fetch_account(acc, args, out_root, exa_key), None
+        except Exception as exc:  # noqa: BLE001 - one account must not stop the month's run
+            return None, failed_report(acc, exc)
+
     def one(unit: list[dict]):
-        states, unit_reports = [], []
-        for acc in unit:
-            with lock:
-                counter[0] += 1
-                print("[%d/%d] %s (%s)" % (counter[0], len(accounts), acc["display_name"], acc["country"]), flush=True)
-            try:
-                reused = load_fetched(acc, args, out_root) if args.resume else None
-                states.append(reused or fetch_account(acc, args, out_root, exa_key))
-            except Exception as exc:  # noqa: BLE001 - one account must not stop the month's run
-                unit_reports.append(failed_report(acc, exc))
+        if broker is None:
+            fetched = [fetch_one(acc) for acc in unit]
+        else:
+            # Batch mode: a group's accounts reach the batch steps together.
+            fetched = pmap(fetch_one, unit, workers=len(unit))
+            with broker.working():
+                return finish_unit([s_ for s_, _r in fetched if s_], [r for _s, r in fetched if r])
+        return finish_unit([s_ for s_, _r in fetched if s_], [r for _s, r in fetched if r])
+
+    def finish_unit(states: list[dict], unit_reports: list[dict]):
         if len(states) > 1:
             share_in_unit(states)
         for state in states:
@@ -3971,8 +4229,12 @@ def main() -> None:
             reports.append(failed_report(a, RuntimeError("no website domain in the account list")))
     units = [[a for a in u if a["domain"]] for u in units]
     units = [u for u in units if u]
-    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+    # Batch mode: every account starts at once and waits at each batch step
+    # for the others; the broker's slots keep --workers of them working.
+    with ThreadPoolExecutor(max_workers=max(1, len(units) if broker else args.workers)) as pool:
         list(pool.map(one, units))
+    if broker is not None:
+        write_batch_report(out_root, broker)
     order = {a["account_slug"]: n for n, a in enumerate(accounts)}
     reports.sort(key=lambda r: order.get(r["account_slug"], 0))
 

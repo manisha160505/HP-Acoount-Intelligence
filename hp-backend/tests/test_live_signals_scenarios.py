@@ -2453,7 +2453,7 @@ def _fetch_with_fallback(tmp_path, monkeypatch, rows, items=None):
                 {"url": "https://c.com/%d" % len(seen["calls"]), "title": "ANZ new thing %d" % len(seen["calls"]),
                  "published": _days_ago(100)}]
 
-    def fake_check(_g, _e, _a, cands, _s, _d):
+    def fake_check(_g, _e, _a, cands, _s, _d, **_kw):
         seen.setdefault("checked", []).extend(c["url"] for c in cands)
         seen.setdefault("checked_titles", []).extend(c["title"] for c in cands)
         return []

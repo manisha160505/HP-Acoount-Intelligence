@@ -31,6 +31,28 @@ docker info >/dev/null 2>&1 || { echo "$RUN_AS cannot run docker"; exit 1; }
 [[ "$(stat -c %a "$ENV_FILE")" == 600 ]] || { echo "$ENV_FILE holds passwords: chmod 600 it"; exit 1; }
 grep -q '^EXA_API_KEY=.' "$REPO/.env" || { echo "EXA_API_KEY is missing from $REPO/.env"; exit 1; }
 chmod +x "$REPO/deploy/live-signals-monthly.sh" "$REPO/deploy/live-signals-alert.sh"
+# Gemini batch mode waits for batch rounds, so the service is allowed longer.
+# Read the settings the way fetch_news does: the env file (what the run
+# exports), then the repository's and the backend's .env files.
+batch_setting() {
+    local f v
+    for f in "$ENV_FILE" "$REPO/.env" "$REPO/hp-backend/.env"; do
+        [[ -f "$f" ]] || continue
+        v="$(grep -E "^$1=" "$f" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d "\"' \r" || true)"
+        if [[ -n "$v" ]]; then printf '%s' "$v"; return; fi
+    done
+}
+BATCH_MODE="$(batch_setting LIVE_SIGNALS_BATCH | tr '[:upper:]' '[:lower:]')"
+BATCH_HOURS="$(batch_setting LIVE_SIGNALS_BATCH_TIMEOUT_HOURS | tr -cd '0-9.')"
+BATCH_HOURS="${BATCH_HOURS%%.*}"
+# With batch mode: 12h of normal work, two batch steps each possibly waiting on
+# a resumed job and then a new one (4 waits of up to LIVE_SIGNALS_BATCH_TIMEOUT_HOURS,
+# 6 by default), plus 2 more for the partial rounds a stuck account can cause
+# (a round goes without it after MAX_WAIT of inactivity; a strict bound is not
+# possible, but any failed or timed-out round turns batching off for the rest of
+# the run), plus 1h each for cancelling and reading, and 4h for the normal calls
+# a failed batch falls back to.
+case "$BATCH_MODE" in ""|off|none) RUN_LIMIT=12h ;; *) RUN_LIMIT="$((12 + 6 * (${BATCH_HOURS:-6} + 1) + 4))h" ;; esac
 command -v curl >/dev/null || { echo "curl is needed for the failure alert"; exit 1; }
 
 sudo tee /etc/systemd/system/hp-live-signals.service >/dev/null <<EOF
@@ -48,8 +70,9 @@ Environment=HOME=$HOME
 # Run files hold client news and backups: readable by the deploy user only.
 UMask=0077
 ExecStart=$REPO/deploy/live-signals-monthly.sh
-# 220 accounts, five at a time, then the dashboard refresh.
-TimeoutStartSec=12h
+# 220 accounts, five at a time, then the dashboard refresh (12h; with Gemini
+# batch mode, more for its two batch rounds: 30h with the 6h default).
+TimeoutStartSec=$RUN_LIMIT
 # On a timeout systemd stops the script, but a container it started would keep
 # running with the lock released; remove every container of this job.
 # Only this run's containers (labelled with its invocation id), never a

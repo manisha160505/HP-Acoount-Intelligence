@@ -193,6 +193,81 @@ calls the cap skipped. The old-news confirmation through Google Search adds
 about USD 0.2 per account. The v4 sample averaged USD 1.41 per account (about
 USD 310 a month for 220 accounts) before the dashboard refresh.
 
+## Gemini batch mode (optional, half price)
+
+Off by default. When on, the main round of the two largest Gemini steps goes
+to Google as batch jobs, billed at half the list price: the full validation,
+and the headline check with the old-event screen. Everything else (first
+filter, pre-check, evidence, merging, Google Search) stays as normal calls.
+
+- **How a run works:** every account runs on its own up to a batch step, hands
+  its requests over and waits. When every unfinished account is waiting, one
+  batch job carries all their requests (one for validation, one for the
+  headline check). `--workers` accounts work at a time; waiting ones don't count.
+- **Same checks:** same prompts, model, settings and row codes; only the way the
+  requests are sent changes.
+- **Retries are normal calls:** an answer the batch didn't give, mixed up or that
+  isn't JSON is asked again the usual way, without another batch round.
+- **Waiting limit:** a batch goes when every unfinished account is waiting, or
+  when requests are waiting and nothing has happened for 10 minutes (no account
+  asked, finished or left, and no batch finished;
+  `LIVE_SIGNALS_BATCH_MAX_WAIT_MINUTES`), so one stuck account can't stall the
+  rest; accounts still working join the next batch round. It is inactivity, not
+  age: accounts reaching a step spread over hours don't split it into partial
+  rounds.
+- **Fallback:** a batch that fails, can't be reached (a 4xx answer, or errors
+  for 30 minutes in a row), or isn't done after 6 hours
+  (`LIVE_SIGNALS_BATCH_TIMEOUT_HOURS`), is cancelled. Answers the cancelled job
+  had finished are used when Vertex writes them (the run waits up to 5 minutes
+  for that); only the rest are answered by normal calls, so the month still
+  finishes. Batching then stays off for the rest of the run, and for a restart
+  of it, so nothing is sent twice.
+- **Resume:** every answer is saved in `<run>/_batches/answers.jsonl` and every
+  job in `_batches/jobs.json`, so a restarted run doesn't resend what was
+  answered (and doesn't charge it again). A job still running at the restart is
+  cancelled at once, so it stops billing (the run waits up to 5 minutes for
+  Vertex to write what it had finished, and uses and charges that once), and
+  its requests go out again in a new job; answers of a job that had already finished are used and charged
+  once at the batch price. Reuse after a restart works only for identical
+  requests: the prompts carry the run's own start day (`run_day.txt`), so this
+  holds for a restart on a later day too.
+- **Report:** each account's `gemini_batch_calls`, `gemini_batch_usd` (at half
+  price) and `batch_wait_minutes`; `batch_report.json` lists each batch's
+  requests, answers, fallbacks and minutes.
+- **Run time:** a batch usually takes minutes (about 5 in the 3-account test),
+  so the run takes a little longer. With batch mode set in the env file,
+  `install-live-signals-timer.sh` allows the service 12h of normal work, plus
+  six waits of up to the timeout (two steps, each possibly on a resumed job and
+  then a new one, plus two for partial rounds a stuck account can cause; a
+  strict bound isn't possible, but a failed or timed-out round turns batching
+  off), 1h extra each, plus 4h: 58 hours with the 6-hour default. It
+  reads the settings from the env file, then the repository's and the backend's
+  `.env` files, as the run does (re-run it after switching or changing the
+  timeout).
+
+Setup, in `~/.hp-live-signals.env` (then re-run `deploy/install-live-signals-timer.sh`):
+
+| Setting | Value |
+|---|---|
+| `LIVE_SIGNALS_BATCH` | `vertex` (`off` or unset = normal calls) |
+| `LIVE_SIGNALS_BATCH_BUCKET` | `<bucket>` (private, us-central1, files deleted after 30 days) |
+| `LIVE_SIGNALS_BATCH_LOCATION` | `us-central1` |
+| `LIVE_SIGNALS_BATCH_PROJECT` | the project the batch jobs run in, if not the backend's `VERTEX_PROJECT` |
+| `LIVE_SIGNALS_BATCH_TIMEOUT_HOURS` | 6 by default |
+| `LIVE_SIGNALS_BATCH_MAX_WAIT_MINUTES` | 10 by default |
+
+Batch jobs run on the same model as the normal calls (gemini-2.5-flash). Each
+run writes to `runs/<run>/batch-<n>-<time>/` in the bucket. They sign in as the
+VM's service account (`<service-account>`: Vertex AI User on the project;
+Storage Object Creator and Storage Object Viewer on the bucket are enough,
+Object Admin also works) through Application Default Credentials. The VM needs
+the `cloud-platform` access scope, or ADC gets no token for Vertex and Storage.
+This works inside the containers too; no key file. The normal calls keep
+the express-mode key and the region rotation. The express key alone can't run
+batch jobs: Vertex batch reads its requests from Cloud Storage. The backend
+image needs `google-auth` (in requirements.txt). If the setup is missing, the
+run prints a warning and uses normal calls.
+
 ## Exit codes
 
 `0` everything loaded and refreshed; `2` some accounts or the refresh failed
