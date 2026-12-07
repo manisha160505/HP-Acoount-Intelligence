@@ -1065,8 +1065,25 @@ def read_is_the_article(c: dict, page: dict) -> bool:
     if len(text) <= 300 or looks_like_consent_page(text):
         return False
     head = strip_publisher(c.get("title") or "")
-    title = strip_publisher(page.get("title") or "")
-    return bool(head and title) and similar(title, head) >= 0.9 and _key_tokens(title) == _key_tokens(head)
+    return bool(head) and any(similar(t, head) >= 0.9 and _key_tokens(t) == _key_tokens(head)
+                              for t in title_variants(page.get("title") or ""))
+
+
+# An outlet or section after a page title: " - Nikkei", " | Business | The
+# Guardian", "：日本経済新聞" (independent review: those failed the 0.9 bar and
+# went to the paid search).
+_TITLE_SUFFIX = re.compile(r"(?:\s+[-|–—]\s+|\s*[：｜]\s*)[^-|–—：｜]{1,60}$")
+
+
+def title_variants(title: str) -> list[str]:
+    """A page title as given, then without its last one and two suffixes."""
+    out = [clean(title)]
+    for _ in range(2):
+        shorter = _TITLE_SUFFIX.sub("", out[-1]).strip()
+        if not shorter or shorter == out[-1]:
+            break
+        out.append(shorter)
+    return [t for t in out if t]
 
 
 _CONSENT = re.compile(r"\b(accept (all )?cookies|cookie (policy|settings|consent)|we use cookies|enable javascript|"
@@ -1573,7 +1590,7 @@ def resolve(c: dict, exa: Exa, since: str) -> dict:
         page = exa.read(c["url"])
         if page and read_is_the_article(c, page):
             feed_date = (c.get("found_by") or "").startswith("google_news") and c["published"]
-            return {**c, "text": page["text"], "read_direct": True,
+            return {**c, "text": page["text"], "read_direct": True, "read_title": page.get("title") or "",
                     "published": feed_date or page.get("published") or c["published"],
                     "date_from": "feed" if feed_date else ("exa" if page.get("published") else c.get("date_from", "")),
                     "publisher": c.get("publisher_site") or c.get("publisher") or ""}
@@ -2052,7 +2069,10 @@ def check_and_validate(gem: Gemini, exa: Exa, acc: dict, cands: list[dict], sinc
                 log_copies(story, i, "same_story_as (%s)" % (c.get("title") or "")[:80])
                 continue
             reason = why.get(norm_url(c["url"]), "")
-            if reason.split(" (")[0] in STORY_REJECTIONS or i + 1 >= len(story):
+            # The next copy is tried only for a failure about this copy: a
+            # model error or the cost cap would fail it the same way.
+            if reason.split(" (")[0] in STORY_REJECTIONS or reason.startswith(("not_checked", "skipped_cap")) \
+                    or i + 1 >= len(story):
                 log_copies(story, i, "same_story_as (%s), rejected: %s" % ((c.get("title") or "")[:60],
                                                                            reason.split(" (")[0]))
             else:
@@ -3438,16 +3458,22 @@ def history_run_day(args, slug: str, history: Path) -> str:
     return ""
 
 
-# Stories a run left unchecked: they are found again only by a full-year search.
+# The note of a month that searched the last run's window again.
+RETRY_NOTE = "again from the last run's start"
+# Stories a run left unchecked: they are found again only by searching again.
 _UNFINISHED_REASONS = ("skipped_cap", "not_checked", "skipped_limit")
 
 
 def history_unfinished(history: Path) -> str:
     """Why the history run may have left news unchecked, or "" (review of #119:
-    what it skipped is older than the next run's recent days)."""
+    what it skipped is older than the next run's recent days). A run with no
+    report (an older run) is judged by its saved fetch."""
     rep_ = _read_json(history.parent / "report.json")
     if not rep_:
-        return ""
+        saved = _read_json(history.parent / FETCHED)
+        if saved.get("capped") or int(saved.get("skipped_cap") or 0) > 0:
+            return "the last run reached its cost cap"
+        return "the last run had errors" if saved.get("errors") else ""
     if rep_.get("capped") == "yes" or rep_.get("searching_stopped_early") == "yes" \
             or int(rep_.get("searches_skipped_at_cap") or 0) > 0:
         return "the last run reached its cost cap"
@@ -3509,10 +3535,19 @@ def search_window(args, slug: str, since: str) -> tuple[set, set, str, str]:
         return known_urls, known_titles, since, "whole year (no validated rows in the history)"
     if getattr(args, "full_year", False):
         return known_urls, known_titles, since, "whole year (--full-year)"
+    day = history_run_day(args, slug, history)
     unfinished = history_unfinished(history)
     if unfinished:
-        return known_urls, known_titles, since, "whole year (%s)" % unfinished
-    day = history_run_day(args, slug, history)
+        # The last run's own window is searched again, so what it skipped gets
+        # its chance; not the whole year every time (independent review: one
+        # error, or a busy account passing the search share, kept accounts on
+        # whole-year searches month after month). A run that was itself such
+        # a second try is not tried a third time.
+        last = _read_json(history.parent / "report.json")
+        last_from = iso_date(last.get("search_from")) or iso_date(_read_json(history.parent / FETCHED).get("since"))
+        if not str(last.get("search_window") or "").startswith(RETRY_NOTE):
+            start = max(since, last_from) if last_from else since
+            return known_urls, known_titles, start, "%s %s (%s)" % (RETRY_NOTE, start, unfinished)
     if not day:
         return known_urls, known_titles, since, "whole year (date of the last run unknown)"
     start = (datetime.fromisoformat(day) - timedelta(days=HISTORY_MARGIN_DAYS)).date().isoformat()

@@ -138,7 +138,10 @@ status=0
 # account searches the whole year again, so a story that failed once (no text
 # yet, a date not confirmed) gets another chance. Off by default.
 FULL=()
-for m in ${LIVE_SIGNALS_FULL_YEAR_MONTHS:-}; do
+MONTHS_SET="${LIVE_SIGNALS_FULL_YEAR_MONTHS:-}"
+read -r -a MONTHS <<<"${MONTHS_SET//,/ }"
+for m in ${MONTHS[@]+"${MONTHS[@]}"}; do
+    [[ "$m" =~ ^0*([1-9]|1[0-2])$ ]] || { log "LIVE_SIGNALS_FULL_YEAR_MONTHS: '$m' is not a month (1-12)"; exit 1; }
     [[ "$((10#$m))" == "$((10#$(date -u +%m)))" ]] && FULL=(--full-year)
 done
 in_backend /opt/live_signals/fetch_news.py --all --out "/runs/$NAME" ${RESUME[@]+"${RESUME[@]}"} ${FULL[@]+"${FULL[@]}"} || status=$?

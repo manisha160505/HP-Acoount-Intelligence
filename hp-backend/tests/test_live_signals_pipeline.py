@@ -212,7 +212,7 @@ def _run_month(tmp_path, monkeypatch, out, parent, child, extra=(), cost_per_sea
     pages = {fetch.norm_url(a["url"]): a["text"] for a in parent + child}
 
     def search(self, name, query, **_kw):
-        SEARCH_SINCE.append(_kw.get("since"))
+        SEARCH_SINCE.append((name, _kw.get("since")))
         if name.startswith(("resolve", "site_")):
             return []
         if self.meter.over_cap():
@@ -351,13 +351,15 @@ def test_a_second_month_searches_only_since_the_last_run_and_skips_known_links(t
     SEARCH_SINCE.clear()
     _run_month(tmp_path, monkeypatch, month1, PARENT, CHILD)
     year_ago = (fetch.now() - fetch.timedelta(days=fetch.WINDOW_DAYS)).date().isoformat()
-    assert set(SEARCH_SINCE) == {year_ago}                       # no history: the whole year
+    assert {s_ for _n, s_ in SEARCH_SINCE} == {year_ago}         # no history: the whole year
     SEARCH_SINCE.clear()
     reports, _rows = _run_month(tmp_path, monkeypatch, tmp_path / "run_2", PARENT, CHILD,
                                 extra=("--previous-run", str(month1)))
     # month 1 ran today: month 2 searches from its run date, less the margin
     recent = (fetch.now() - fetch.timedelta(days=fetch.HISTORY_MARGIN_DAYS)).date().isoformat()
-    topic_searches = [s_ for s_ in SEARCH_SINCE if s_]
-    assert topic_searches and set(topic_searches) <= {recent, year_ago} and recent in topic_searches
+    # Every topic search starts at the window; only look-ups of a known
+    # headline may reach back the 12 months.
+    topic_searches = {s_ for n, s_ in SEARCH_SINCE if s_ and not n.startswith("resolve")}
+    assert topic_searches == {recent}
     assert reports["ANZ_GROUP"]["search_from"] == recent
     assert reports["ANZ_GROUP"]["skipped_already_in_history"] > 0   # last month's links are not paid for again
