@@ -187,3 +187,149 @@ def test_a_setting_comes_from_the_environment_or_the_env_files(tmp_path, monkeyp
     assert fetch.env_setting("LIVE_SIGNALS_TEST_SETTING") == "from-file"
     monkeypatch.setenv("LIVE_SIGNALS_TEST_SETTING", "from-env")
     assert fetch.env_setting("LIVE_SIGNALS_TEST_SETTING") == "from-env"
+
+
+# --- review of #120 ------------------------------------------------------------------------
+
+def test_a_request_repeated_within_one_call_is_sent_and_answered_each_time(tmp_path):
+    # The old-event screen asks the same question twice on purpose.
+    backend, out = Backend(), {}
+    broker = _broker(tmp_path, backend)
+    _member(broker, [_req("same"), _req("same")], out, "x")
+    assert len(backend.sent[0]) == 2 and all(out["x"])
+
+
+def test_an_error_while_running_a_batch_freezes_no_account(tmp_path, monkeypatch):
+    backend, out = Backend(), {}
+    broker = _broker(tmp_path, backend)
+
+    def broken(_job):
+        raise OSError("disk full")
+    monkeypatch.setattr(broker.store, "save_job", broken)
+    threads = [threading.Thread(target=_member, args=(broker, [_req(n)], out, n)) for n in ("a", "b")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert not any(t.is_alive() for t in threads)              # nobody is left waiting
+    assert out["a"] == [None] and out["b"] == [None]           # both answered by normal calls
+    assert broker.disabled and broker.waiting == 0
+
+
+def test_after_a_failed_batch_the_run_and_its_restart_use_normal_calls(tmp_path):
+    backend, out = Backend("failed"), {}
+    _member(_broker(tmp_path, backend), [_req("x")], out, "first")
+    again = Backend()
+    broker = _broker(tmp_path, again)                          # restarted: the store remembers
+    assert broker.disabled
+    _member(broker, [_req("x"), _req("y")], out, "second")
+    assert again.sent == [] and out["second"] == [None, None]
+
+
+def test_no_access_fails_at_once_instead_of_waiting_for_the_deadline(tmp_path):
+    class NoAccess(Backend):
+        def poll(self, job):
+            raise _HttpError(403)
+    backend, out = NoAccess(), {}
+    broker = _broker(tmp_path, backend, timeout_s=3600)
+    started = time.time()
+    _member(broker, [_req("x")], out, "x")
+    assert time.time() - started < 5 and out["x"] == [None] and broker.batches[0]["state"] == "failed"
+
+
+class _HttpError(Exception):
+    def __init__(self, status):
+        super().__init__("HTTP %d" % status)
+        self.response = SimpleNamespace(status_code=status)
+
+
+def test_a_job_left_running_by_an_earlier_attempt_is_cancelled_at_the_end(tmp_path):
+    store = gb.BatchStore(tmp_path / "_batches")
+    store.save_job({"job": "orphan", "keys": ["k-not-asked"], "requests": 1, "sent_ts": time.time(),
+                    "finished": "", "state": "running"})
+    backend = Backend()
+    broker = gb.BatchBroker(backend, store, slots=1, poll_s=0.01, settle_s=0.05)
+    broker.close()
+    assert backend.cancelled == ["orphan"] and store.jobs[0]["state"].startswith("cancelled")
+
+
+def test_answers_saved_before_a_restart_are_not_charged_again(tmp_path):
+    out = {}
+    _member(_broker(tmp_path, Backend()), [_req("x")], out, "first")
+    gem = fetch.Gemini.__new__(fetch.Gemini)
+    gem.meter = fetch.Meter()
+    gem.settings = SimpleNamespace(chat_model="google/gemini-2.5-flash")
+    gem.json = lambda *_a, **_kw: None
+    broker = _broker(tmp_path, Backend())
+    broker.join()
+    gem.batch = broker
+    try:
+        res = gem.json_many([("system", "x", "")])
+    finally:
+        broker.leave()
+    assert res == [{"echo": "x"}] and gem.meter.batch_usd() == 0 and gem.meter.batch_calls == 0
+
+
+def test_a_line_cut_short_by_a_crash_does_not_swallow_the_next_answer(tmp_path):
+    store = gb.BatchStore(tmp_path / "_b")
+    store.save_answers({"k1": {"text": "{}"}})
+    with (tmp_path / "_b" / "answers.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write('{"key": "k2", "text": "cut sh')                 # the crash
+    gb.BatchStore(tmp_path / "_b").save_answers({"k3": {"text": "{}"}})
+    assert set(gb.BatchStore(tmp_path / "_b").answers) == {"k1", "k3"}
+
+
+def test_the_cost_cap_is_checked_per_request(tmp_path):
+    asked = []
+    gem = fetch.Gemini.__new__(fetch.Gemini)
+    gem.meter = fetch.Meter()
+    gem.meter.cap_usd = 0.002                       # room for about one request
+    gem.settings = SimpleNamespace(chat_model="google/gemini-2.5-flash")
+    gem.json = lambda _s, user, _model="": asked.append(user) or {"normal": user}
+
+    class Ask:
+        def ask(self, requests):
+            return [{"text": '{"b": 1}', "tokens_in": 10, "tokens_out": 10} for _ in requests]
+    gem.batch = Ask()
+    out = gem.json_many([("s", "u1", ""), ("s", "u2", ""), ("s", "u3", "")])
+    assert out[0] == {"b": 1} and asked == ["u2", "u3"]       # the rest asked the usual way (it stops at the cap)
+
+
+def test_the_prompts_carry_the_runs_own_day(monkeypatch):
+    monkeypatch.setattr(fetch, "RUN_DAY", ["2026-12-01"])
+    user = fetch._judge_user({"display_name": "X", "domain": "x.com", "country": "AU"},
+                             [{"url": "https://a.com/1", "title": "t", "publisher": "p", "published": ""}])
+    assert "Today (UTC): 2026-12-01" in user
+
+
+def test_vertex_results_never_list_the_whole_bucket_and_follow_pages():
+    class Http:
+        def __init__(self, out_dir):
+            self.out_dir, self.listed = out_dir, []
+
+        def get(self, url, params=None, **_kw):
+            if "batchPredictionJobs" in url:
+                return SimpleNamespace(raise_for_status=lambda: None,
+                                       json=lambda: {"outputInfo": {"gcsOutputDirectory": self.out_dir}})
+            if params and "alt" in params:
+                key = "l1" if url.endswith("p1.jsonl") else "l2"
+                line = json.dumps({"request": {"labels": {"key": key}},
+                                   "response": {"candidates": [{"content": {"parts": [{"text": "{}"}]}}]}})
+                return SimpleNamespace(raise_for_status=lambda: None, text=line)
+            self.listed.append(dict(params))
+            page = params.get("pageToken")
+            body = {"items": [{"name": "runs/r/batch-1/output/p%s.jsonl" % (page or "1")}]}
+            if not page:
+                body["nextPageToken"] = "2"
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: body)
+    empty = gb.VertexBatchBackend("p", "us-central1", "b", session=Http(""))
+    try:
+        empty.results("projects/p/locations/us-central1/batchPredictionJobs/1", {})
+        raise AssertionError("expected an error")
+    except RuntimeError:
+        pass
+    http = Http("gs://b/runs/r/batch-1/output")
+    backend = gb.VertexBatchBackend("p", "us-central1", "b", session=http)
+    got = backend.results("projects/p/locations/us-central1/batchPredictionJobs/1", {"l1": {}, "l2": {}})
+    assert len(http.listed) == 2 and all(p["prefix"] == "runs/r/batch-1/output/" for p in http.listed)
+    assert set(got) == {"l1", "l2"}

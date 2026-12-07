@@ -203,18 +203,25 @@ filter, pre-check, evidence, merging, Google Search) stays as normal calls.
   requests are sent changes.
 - **Retries are normal calls:** an answer the batch didn't give, mixed up or that
   isn't JSON is asked again the usual way, without another batch round.
-- **Fallback:** a batch that fails, or isn't done after 24 hours
-  (`LIVE_SIGNALS_BATCH_TIMEOUT_HOURS`), is cancelled and its requests are
-  answered by normal calls, so the month still finishes.
+- **Fallback:** a batch that fails, can't be reached (a 4xx answer, or 5 errors
+  in a row), or isn't done after 6 hours (`LIVE_SIGNALS_BATCH_TIMEOUT_HOURS`), is
+  cancelled and its requests are answered by normal calls, so the month still
+  finishes. Batching then stays off for the rest of the run, and for a restart
+  of it, so nothing is sent twice.
 - **Resume:** every answer is saved in `<run>/_batches/answers.jsonl` and every
   job in `_batches/jobs.json`, so a restarted run doesn't resend what was
-  answered, and picks up a job still running instead of sending it again.
+  answered (and doesn't charge it again), and picks up a job still running
+  instead of sending it again. The prompts carry the run's own start day
+  (`run_day.txt`), so this holds for a restart on a later day too. A job left
+  running by an earlier attempt and not picked up is cancelled at the end.
 - **Report:** each account's `gemini_batch_calls`, `gemini_batch_usd` (at half
   price) and `batch_wait_minutes`; `batch_report.json` lists each batch's
   requests, answers, fallbacks and minutes.
-- **Run time:** a batch usually takes minutes to a few hours, so the run takes
-  longer. With batch mode set in the env file, `install-live-signals-timer.sh`
-  allows the service 60 hours instead of 12 (re-run it after switching).
+- **Run time:** a batch usually takes minutes (about 5 in the 3-account test),
+  so the run takes a little longer. With batch mode set in the env file,
+  `install-live-signals-timer.sh` allows the service 12h of normal work, plus two
+  batch rounds of up to the timeout, plus 4h: 30 hours with the 6-hour default
+  (re-run it after switching or changing the timeout).
 
 Setup, in `~/.hp-live-signals.env` (then re-run `deploy/install-live-signals-timer.sh`):
 

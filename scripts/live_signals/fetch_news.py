@@ -1235,14 +1235,30 @@ class Gemini:
         broker = getattr(self, "batch", None)
         if broker is None or self.meter.at_hard_cap():
             return pmap(self._json_plain, requests, workers=GEMINI_PARALLEL)
-        models = [m or self.settings.chat_model for _s, _u, m in requests]
-        answers = broker.ask([(m, s_, u) for m, (s_, u, _m) in zip(models, requests)])
+        # The cost cap per request (#120 review): only the requests the cap
+        # still allows, by an estimate of their cost, go into the batch; the
+        # rest are asked the usual way, which stops at the cap.
+        room = (self.meter.cap_usd - self.meter.total_usd()) if self.meter.cap_usd else float("inf")
+        batched = []
+        for i, (s_, u, _m) in enumerate(requests):
+            est = ((len(s_) + len(u)) / 4 * GEMINI_IN_PER_M + 1500 * GEMINI_OUT_PER_M) / 1e6 \
+                * gemini_batch.BATCH_PRICE_SHARE
+            if est > room:
+                break
+            room -= est
+            batched.append(i)
+        models = [requests[i][2] or self.settings.chat_model for i in batched]
+        answers = broker.ask([(m, requests[i][0], requests[i][1]) for m, i in zip(models, batched)])
+        got_by = dict(zip(batched, answers))
         out: list[dict | None] = [None] * len(requests)
         again = []
         waited = 0.0
-        for i, ((system, user, model), got) in enumerate(zip(requests, answers)):
+        for i, (system, _user, _model) in enumerate(requests):
+            got = got_by.get(i)
             parsed = parse_json(got["text"]) if got else None
-            if got:
+            if got and not got.get("paid"):
+                # An answer saved earlier (a restart, or another account's
+                # identical request) was paid for then.
                 waited = max(waited, float(got.get("waited_s") or 0))
                 tin, tout = int(got.get("tokens_in") or 0), int(got.get("tokens_out") or 0)
                 usd = (tin * GEMINI_IN_PER_M + tout * GEMINI_OUT_PER_M) / 1e6 * gemini_batch.BATCH_PRICE_SHARE
@@ -1729,15 +1745,25 @@ def gemini_many(gem, requests: list[tuple[str, str, str]]) -> list[dict | None]:
     return [gem.json(s_, u, model=m) if m else gem.json(s_, u) for s_, u, m in requests]
 
 
+# The day the run started, written into the prompts that say "Today". A run
+# resumed on a later day sends the same prompts, so the answers saved for them
+# are used and no batch is sent twice (#120 review). Set by main().
+RUN_DAY: list = []
+
+
+def run_day() -> str:
+    return RUN_DAY[0] if RUN_DAY else now().date().isoformat()
+
+
 def _judge_user(acc: dict, batch: list[dict]) -> str:
-    return account_brief(acc) + "\nToday (UTC): %s\n\nItems:\n" % now().date().isoformat() + items_json(
+    return account_brief(acc) + "\nToday (UTC): %s\n\nItems:\n" % run_day() + items_json(
         [{"n": i, "url": c["url"], "headline": c["title"], "outlet": c["publisher"],
           "published_metadata_may_be_wrong": c["published"] or "unknown",
           "article_text": (c.get("text") or "(no article text available)")[:2500]} for i, c in enumerate(batch)])
 
 
 def _judge(gem: Gemini, system: str, acc: dict, batch: list[dict], model: str = "") -> dict[int, dict]:
-    user = account_brief(acc) + "\nToday (UTC): %s\n\nItems:\n" % now().date().isoformat() + items_json(
+    user = account_brief(acc) + "\nToday (UTC): %s\n\nItems:\n" % run_day() + items_json(
         [{"n": i, "url": c["url"], "headline": c["title"], "outlet": c["publisher"],
           "published_metadata_may_be_wrong": c["published"] or "unknown",
           "article_text": (c.get("text") or "(no article text available)")[:2500]} for i, c in enumerate(batch)])
@@ -3744,8 +3770,8 @@ def finish_account(state: dict, args, out_root: Path) -> dict:
         "exa_usd": round(meter.exa_usd, 4),
         "rss_calls": meter.rss_calls,
         "gemini_calls": meter.gemini_calls,
-        "gemini_tokens_in": meter.gemini_in,
-        "gemini_tokens_out": meter.gemini_out,
+        "gemini_tokens_in": meter.gemini_in + meter.batch_in,
+        "gemini_tokens_out": meter.gemini_out + meter.batch_out,
         "gemini_usd": round(meter.gemini_usd(), 4),
         "gemini_batch_calls": meter.batch_calls,
         "gemini_batch_usd": round(meter.batch_usd(), 4),
@@ -3891,6 +3917,7 @@ def make_batch_broker(args, out_root: Path):
 def write_batch_report(out_root: Path, broker) -> None:
     """Each batch of this run: requests, answered, sent to normal calls, how
     long it took (also in _batches/jobs.json with its id)."""
+    broker.close()
     write_json(out_root / "batch_report.json", broker.batches)
     for b in broker.batches:
         print("  batch %s: %s requests, %s answered, %s by normal calls, %s min (%s)" % (
@@ -3924,7 +3951,7 @@ def main() -> None:
                     help="Gemini batch mode for the full validation and the headline check: off or vertex "
                          "(LIVE_SIGNALS_BATCH_BUCKET, _LOCATION, _PROJECT; the VM's service account)")
     ap.add_argument("--batch-timeout-hours", type=float,
-                    default=float(env_setting("LIVE_SIGNALS_BATCH_TIMEOUT_HOURS") or 24),
+                    default=float(env_setting("LIVE_SIGNALS_BATCH_TIMEOUT_HOURS") or 6),
                     help="a batch not done after this long is cancelled and sent as normal calls")
     ap.add_argument("--batch-poll-seconds", type=float, default=30.0)
     ap.add_argument("--full-year", action="store_true",
@@ -3957,6 +3984,15 @@ def main() -> None:
     out_root = Path(args.out) if args.out else REPO / "live_signals_runs" / now().strftime("run_%Y%m%dT%H%M%SZ")
     out_root.mkdir(parents=True, exist_ok=True)
     print("Writing to %s" % out_root, flush=True)
+    day_file = out_root / "run_day.txt"
+    try:
+        day = iso_date(day_file.read_text(encoding="utf-8").strip())
+    except OSError:
+        day = ""
+    if not day:
+        day = now().date().isoformat()
+        day_file.write_text(day, encoding="utf-8")
+    RUN_DAY[:] = [day]
 
     reports: list[dict] = []
     lock = threading.Lock()
