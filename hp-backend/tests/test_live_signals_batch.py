@@ -9,6 +9,7 @@ Run: python -m pytest tests/test_live_signals_batch.py -v
 
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -27,9 +28,11 @@ class Backend:
 
     def __init__(self, end="succeeded"):
         self.end, self.sent, self.cancelled, self.polled = end, [], [], []
+        self.jobs = {}
 
     def submit(self, batch):
         self.sent.append(sorted(batch))
+        self.jobs["job%d" % len(self.sent)] = set(batch)
         return "job%d" % len(self.sent)
 
     def poll(self, job):
@@ -37,8 +40,11 @@ class Backend:
         return self.end
 
     def results(self, job, batch):
-        return {k: {"text": json.dumps({"echo": r["user"]}), "tokens_in": 100, "tokens_out": 10}
-                for k, r in batch.items()}
+        # Only the requests this job carries (a job from before a restart:
+        # the ones the caller says it carries).
+        carried = self.jobs.get(job, set(batch))
+        return {k: {"text": json.dumps({"echo": r.get("user", k)}), "tokens_in": 100, "tokens_out": 10}
+                for k, r in batch.items() if k in carried}
 
     def cancel(self, job):
         self.cancelled.append(job)
@@ -199,13 +205,13 @@ def test_a_request_repeated_within_one_call_is_sent_and_answered_each_time(tmp_p
     assert len(backend.sent[0]) == 2 and all(out["x"])
 
 
-def test_an_error_while_running_a_batch_freezes_no_account(tmp_path, monkeypatch):
+def test_an_error_while_running_a_batch_freezes_no_account_and_stops_the_job(tmp_path, monkeypatch):
     backend, out = Backend(), {}
     broker = _broker(tmp_path, backend)
 
-    def broken(_job):
-        raise OSError("disk full")
-    monkeypatch.setattr(broker.store, "save_job", broken)
+    def broken(_job, _first):
+        raise RuntimeError("something unexpected")
+    monkeypatch.setattr(broker, "_poll", broken)
     threads = [threading.Thread(target=_member, args=(broker, [_req(n)], out, n)) for n in ("a", "b")]
     for t in threads:
         t.start()
@@ -214,6 +220,19 @@ def test_an_error_while_running_a_batch_freezes_no_account(tmp_path, monkeypatch
     assert not any(t.is_alive() for t in threads)              # nobody is left waiting
     assert out["a"] == [None] and out["b"] == [None]           # both answered by normal calls
     assert broker.disabled and broker.waiting == 0
+    assert backend.cancelled == ["job1"]                       # not paid for twice
+
+
+def test_answers_in_hand_are_used_even_if_saving_them_fails(tmp_path, monkeypatch):
+    backend, out = Backend(), {}
+    broker = _broker(tmp_path, backend)
+
+    def disk_full(*_a):
+        raise OSError("disk full")
+    monkeypatch.setattr(broker.store, "save_job", disk_full)
+    monkeypatch.setattr(broker.store, "save_answers", disk_full)
+    _member(broker, [_req("x")], out, "x")
+    assert json.loads(out["x"][0]["text"])["echo"] == "x"
 
 
 def test_after_a_failed_batch_the_run_and_its_restart_use_normal_calls(tmp_path):
@@ -333,3 +352,92 @@ def test_vertex_results_never_list_the_whole_bucket_and_follow_pages():
     got = backend.results("projects/p/locations/us-central1/batchPredictionJobs/1", {"l1": {}, "l2": {}})
     assert len(http.listed) == 2 and all(p["prefix"] == "runs/r/batch-1/output/" for p in http.listed)
     assert set(got) == {"l1", "l2"}
+
+
+
+# --- independent review of #120 (round 3) ------------------------------------------------
+
+def test_every_key_is_a_valid_vertex_label():
+    keys = gb.BatchBroker.keys_for([_req("same"), _req("same"), _req("same"), _req("other")])
+    assert len(set(keys)) == 4 and all(re.fullmatch(r"[a-z0-9_-]{1,63}", k) for k in keys)
+
+
+def test_a_restart_takes_the_old_jobs_answers_and_sends_the_rest(tmp_path):
+    store = gb.BatchStore(tmp_path / "_batches")
+    old_key = gb.request_key(*_req("a"))
+    store.save_job({"job": "old-job", "keys": [old_key], "requests": 1, "sent_ts": time.time(),
+                    "finished": "", "state": "running"})
+    backend, out = Backend(), {}
+    broker = gb.BatchBroker(backend, store, slots=1, poll_s=0.01, settle_s=0.05)
+    _member(broker, [_req("a"), _req("b")], out, "x")
+    assert backend.polled[0] == "old-job" and len(backend.sent) == 1 and len(backend.sent[0]) == 1
+    assert [json.loads(a["text"])["echo"] for a in out["x"]] == ["a", "b"]
+
+
+def test_a_restart_harvests_a_finished_job_and_does_not_count_an_unneeded_one_as_failed(tmp_path):
+    store = gb.BatchStore(tmp_path / "_batches")
+    done_key = gb.request_key(*_req("done"))
+    store.save_job({"job": "job-done", "keys": [done_key], "requests": 1, "sent_ts": time.time(),
+                    "finished": "", "state": "running"})
+    backend = Backend()
+    broker = gb.BatchBroker(backend, store, slots=1, poll_s=0.01, settle_s=0.05)
+    broker.recover()
+    assert done_key in store.answers and store.jobs[0]["state"] == "succeeded"
+    out = {}
+    _member(broker, [_req("done")], out, "x")
+    assert backend.sent == [] and out["x"][0]["paid"]
+    store.save_job({"job": "job-left", "keys": ["k-unused"], "requests": 1, "sent_ts": time.time(),
+                    "finished": "", "state": "running"})
+    broker.close()
+    assert not gb.BatchStore(tmp_path / "_batches").failed_before()
+
+
+def test_a_short_outage_does_not_end_batching_but_a_long_one_does(tmp_path, monkeypatch):
+    class Flaky(Backend):
+        def __init__(self, errors):
+            super().__init__()
+            self.errors = errors
+
+        def poll(self, job):
+            if self.errors:
+                self.errors -= 1
+                raise _HttpError(503)
+            return "succeeded"
+    out = {}
+    broker = _broker(tmp_path / "short", Flaky(3))
+    _member(broker, [_req("x")], out, "x")
+    assert out["x"][0] and not broker.disabled
+    monkeypatch.setattr(gb, "POLL_ERROR_WINDOW_S", 0)
+    broker = _broker(tmp_path / "long", Flaky(100))
+    _member(broker, [_req("y")], out, "y")
+    assert out["y"] == [None] and broker.disabled
+
+
+def test_a_partly_succeeded_vertex_job_counts_as_done():
+    http = SimpleNamespace(get=lambda *_a, **_kw: SimpleNamespace(
+        raise_for_status=lambda: None, json=lambda: {"state": "JOB_STATE_PARTIALLY_SUCCEEDED"}))
+    backend = gb.VertexBatchBackend("p", "us-central1", "b", session=http)
+    assert backend.poll("projects/p/locations/us-central1/batchPredictionJobs/1") == "succeeded"
+
+
+def test_the_same_request_from_two_accounts_is_charged_once(tmp_path):
+    backend, out = Backend(), {}
+    broker = _broker(tmp_path, backend)
+    threads = [threading.Thread(target=_member, args=(broker, [_req("same")], out, n)) for n in ("a", "b")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert sorted(bool(out[n][0].get("paid")) for n in ("a", "b")) == [False, True]
+
+
+def test_a_restart_on_a_later_day_sends_the_same_requests(monkeypatch):
+    monkeypatch.setattr(fetch, "RUN_DAY", ["2026-12-01"])
+    item = [{"url": "https://a.com/1", "title": "t", "publisher": "p", "published": ""}]
+    acc = {"display_name": "X", "domain": "x.com", "country": "AU"}
+    keys = []
+    for today in ("2026-12-01", "2026-12-03"):
+        monkeypatch.setattr(fetch, "now", lambda d=today: fetch.datetime.fromisoformat(d + "T10:00:00+00:00"))
+        system = fetch.VALIDATE_SYSTEM.format(cutoff=fetch.window_start(), topics=", ".join(fetch.PERIPHERAL_AREAS))
+        keys.append(gb.request_key("m", system, fetch._judge_user(acc, item)))
+    assert keys[0] == keys[1]

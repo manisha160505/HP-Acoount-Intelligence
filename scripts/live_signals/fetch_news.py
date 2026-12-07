@@ -1755,6 +1755,11 @@ def run_day() -> str:
     return RUN_DAY[0] if RUN_DAY else now().date().isoformat()
 
 
+def window_start() -> str:
+    """The first day of the 12 months, counted from the run's own day."""
+    return (datetime.fromisoformat(run_day()) - timedelta(days=WINDOW_DAYS)).date().isoformat()
+
+
 def _judge_user(acc: dict, batch: list[dict]) -> str:
     return account_brief(acc) + "\nToday (UTC): %s\n\nItems:\n" % run_day() + items_json(
         [{"n": i, "url": c["url"], "headline": c["title"], "outlet": c["publisher"],
@@ -3174,7 +3179,9 @@ def _fetch_account(acc: dict, args, out_root: Path, exa_key: str) -> dict:
     exa = Exa(exa_key, meter, raw)
     gem = Gemini(meter)
     gem.batch = getattr(args, "batch_broker", None)
-    since = (now() - timedelta(days=WINDOW_DAYS)).date().isoformat()
+    # From the run's own day: the validation prompt carries this cutoff, and a
+    # run resumed on a later day must send the same prompts (#120 review).
+    since = window_start()
     dropped: list[dict] = []
     started = time.time()
     limit = getattr(args, "resolve_limit", RESOLVE_LIMIT) or 0
@@ -3910,8 +3917,10 @@ def make_batch_broker(args, out_root: Path):
         print("WARNING: batch mode %s not available (%s); using normal calls" % (mode, exc), flush=True)
         return None
     store = gemini_batch.BatchStore(out_root / "_batches")
-    return gemini_batch.BatchBroker(backend, store, slots=max(1, args.workers),
-                                    timeout_s=args.batch_timeout_hours * 3600, poll_s=args.batch_poll_seconds)
+    broker = gemini_batch.BatchBroker(backend, store, slots=max(1, args.workers),
+                                      timeout_s=args.batch_timeout_hours * 3600, poll_s=args.batch_poll_seconds)
+    broker.recover()
+    return broker
 
 
 def write_batch_report(out_root: Path, broker) -> None:

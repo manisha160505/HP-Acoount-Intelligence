@@ -39,6 +39,13 @@ def request_key(model: str, system: str, user: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
+# The state of a job a restart found running and did not need any more.
+CANCELLED_UNUSED = "cancelled (not needed after a restart)"
+# How long polling may keep failing (network, 5xx, 429) before the batch is
+# given up: a short outage must not cost the whole run its batching.
+POLL_ERROR_WINDOW_S = 30 * 60
+
+
 def _now() -> float:
     return time.time()
 
@@ -102,9 +109,11 @@ class BatchStore:
                          and keys & set(j.get("keys") or [])), None)
 
     def failed_before(self) -> bool:
-        """An earlier batch of this run failed, timed out or could not be sent."""
+        """An earlier batch of this run failed, timed out or could not be sent
+        (a job cancelled because a restart did not need it does not count)."""
         with self.lock:
-            return any(j.get("finished") and j.get("state") != "succeeded" for j in self.jobs)
+            return any(j.get("finished") and j.get("state") not in ("succeeded", CANCELLED_UNUSED)
+                       for j in self.jobs)
 
 
 class BatchBroker:
@@ -121,10 +130,9 @@ class BatchBroker:
     by a normal call, and nothing is sent twice."""
 
     def __init__(self, backend, store: BatchStore, slots: int, timeout_s: float = 6 * 3600,
-                 poll_s: float = 30.0, settle_s: float = 2.0, max_poll_errors: int = 5):
+                 poll_s: float = 30.0, settle_s: float = 2.0):
         self.backend, self.store = backend, store
         self.timeout_s, self.poll_s, self.settle_s = timeout_s, poll_s, settle_s
-        self.max_poll_errors = max_poll_errors
         self.slots = threading.BoundedSemaphore(max(1, slots))
         self.cv = threading.Condition()
         self.members = 0          # accounts started and not finished
@@ -136,6 +144,8 @@ class BatchBroker:
         self.last_ask = 0.0
         self.batches: list[dict] = []
         self.resumed_jobs: set[str] = set()
+        self.delivered: set[str] = set()   # keys already handed to an account (charged once)
+        self.current_job = ""               # the job being waited for, cancelled if something breaks
         self.disabled = store.failed_before()
 
     # --- membership ------------------------------------------------------------------
@@ -177,7 +187,7 @@ class BatchBroker:
             base = request_key(*r)
             n = seen.get(base, 0)
             seen[base] = n + 1
-            out.append(base if n == 0 else "%s:%d" % (base, n))
+            out.append(base if n == 0 else "%s-%d" % (base, n))   # a Vertex label: [a-z0-9_-] only
         return out
 
     def ask(self, requests: list[tuple[str, str, str]]) -> list[dict | None]:
@@ -209,7 +219,11 @@ class BatchBroker:
                                 continue
                             self.cv.wait(timeout=1.0)
                         for k in todo:
-                            out[k] = self.answers.get(k)
+                            got = self.answers.get(k)
+                            # Another account's identical request in the same
+                            # batch was charged already.
+                            out[k] = {**got, "paid": True} if got is not None and k in self.delivered else got
+                            self.delivered.add(k)
                     finally:
                         self.waiting -= 1
                         self.cv.notify_all()
@@ -236,11 +250,19 @@ class BatchBroker:
             got = self._run_batch(batch)
         except Exception as exc:  # noqa: BLE001 - a broken batch must not freeze the run
             got = {}
-            self.batches.append({"job": "", "requests": len(batch), "answered": 0, "fallback": len(batch),
-                                 "state": "error: %s" % str(exc)[:200], "sent": "", "finished": _iso(_now()),
-                                 "minutes": 0})
+            if self.current_job:
+                # Its requests are asked again as normal calls: stop the job,
+                # so they are not paid for twice.
+                try:
+                    self.backend.cancel(self.current_job)
+                except Exception:  # noqa: BLE001 - best effort
+                    pass
+            self.batches.append({"job": self.current_job, "requests": len(batch), "answered": 0,
+                                 "fallback": len(batch), "state": "error: %s" % str(exc)[:200], "sent": "",
+                                 "finished": _iso(_now()), "minutes": 0})
             self.disabled = True
         finally:
+            self.current_job = ""
             self.cv.acquire()
             self.sending = False
         for k in batch:
@@ -249,39 +271,54 @@ class BatchBroker:
                 self.failed.add(k)
         self.cv.notify_all()
 
-    def _poll(self, job: str, errors: int) -> tuple[str, int]:
-        """The job's state and the count of errors in a row. A 4xx answer (no
-        access, no such job) or too many errors in a row is a failure, not a
-        wait until the deadline (#120 review)."""
+    def _poll(self, job: str, first_error: float) -> tuple[str, float]:
+        """The job's state, and when the current run of errors began (0: none).
+        A 4xx answer other than 429 (no access, no such job) is a failure at
+        once; a network error, 429 or 5xx only after POLL_ERROR_WINDOW_S of
+        them in a row (#120 review: a short outage must not end batching)."""
         try:
-            return self.backend.poll(job), 0
+            return self.backend.poll(job), 0.0
         except Exception as exc:  # noqa: BLE001
             status = getattr(getattr(exc, "response", None), "status_code", None)
             if isinstance(status, int) and 400 <= status < 500 and status != 429:
-                return "failed", errors + 1
-            errors += 1
-            return ("failed" if errors >= self.max_poll_errors else "unknown"), errors
+                return "failed", first_error or _now()
+            first_error = first_error or _now()
+            return ("failed" if _now() - first_error >= POLL_ERROR_WINDOW_S else "unknown"), first_error
 
     def _run_batch(self, batch: dict[str, dict]) -> dict[str, dict]:
-        keys = set(batch)
-        record = self.store.running_job(keys)
-        if record is not None:
-            self.resumed_jobs.add(record["job"])
-        else:
-            record = {"job": "", "keys": sorted(keys), "requests": len(batch), "sent": _iso(_now()),
+        """Answers for a batch: from a job an earlier attempt of this run left
+        running, for the requests it carries, and from a new job for the rest
+        (#120 review: the rest used to go to normal calls)."""
+        got: dict[str, dict] = {}
+        old = self.store.running_job(set(batch))
+        if old is not None:
+            self.resumed_jobs.add(old["job"])
+            mine = {k: v for k, v in batch.items() if k in set(old.get("keys") or [])}
+            got.update(self._wait(old, mine))
+            batch = {k: v for k, v in batch.items() if k not in mine}
+        if batch and not self.disabled:
+            record = {"job": "", "keys": sorted(batch), "requests": len(batch), "sent": _iso(_now()),
                       "sent_ts": _now(), "finished": "", "state": "sending", "fallback": 0}
             try:
                 record["job"] = self.backend.submit(batch)
                 record["state"] = "running"
             except Exception as exc:  # noqa: BLE001 - a batch that cannot be sent falls back
                 record.update(state="not sent: %s" % str(exc)[:200], finished=_iso(_now()))
-            self.store.save_job(record)
+            got.update(self._wait(record, batch))
+        return got
+
+    def _wait(self, record: dict, batch: dict[str, dict]) -> dict[str, dict]:
+        """Waits for one job and reads its answers for `batch`. Saving the
+        record or the answers is best effort: answers in hand are used even
+        if they could not be saved."""
+        self.current_job = record.get("job") or ""
+        self._save_job(record)
         got: dict[str, dict] = {}
         if record["job"] and not record.get("finished"):
             deadline = float(record.get("sent_ts") or _now()) + self.timeout_s
-            errors = 0
+            first_error = 0.0
             while True:
-                state, errors = self._poll(record["job"], errors)
+                state, first_error = self._poll(record["job"], first_error)
                 if state == "succeeded":
                     try:
                         got = self.backend.results(record["job"], batch)
@@ -300,15 +337,51 @@ class BatchBroker:
             record["finished"] = _iso(_now())
         if record.get("state") != "succeeded":
             self.disabled = True          # the rest of the run uses normal calls
+        self.current_job = ""
         record["minutes"] = round((_now() - float(record.get("sent_ts") or _now())) / 60, 1)
         answered = {k: v for k, v in got.items() if k in batch and v and v.get("text")}
         record["answered"] = len(answered)
         record["fallback"] = len(batch) - len(answered)
-        self.store.save_answers(answered)
-        self.store.save_job(record)
+        try:
+            self.store.save_answers(answered)
+        except OSError as exc:
+            record["state"] += " (answers not saved: %s)" % str(exc)[:100]
+        self._save_job(record)
         self.batches.append({k: record.get(k) for k in ("job", "requests", "answered", "fallback", "state",
                                                          "sent", "finished", "minutes")})
         return answered
+
+    def _save_job(self, record: dict) -> None:
+        try:
+            self.store.save_job(record)
+        except OSError:
+            pass      # the job is still waited for; only the restart record is missing
+
+    def recover(self) -> None:
+        """At the start of a restarted run: a job an earlier attempt left
+        unfinished is checked once. Its answers are saved if it is done (the
+        restart then finds them), it is marked failed if it failed, and if it
+        is still running it is left to be picked up; close() cancels it at the
+        end if nothing needed it (#120 review)."""
+        for job in list(self.store.jobs):
+            if not job.get("job") or job.get("finished"):
+                continue
+            try:
+                state = self.backend.poll(job["job"])
+            except Exception:  # noqa: BLE001 - checked again when picked up
+                continue
+            if state == "succeeded":
+                try:
+                    got = self.backend.results(job["job"], {k: {} for k in job.get("keys") or []})
+                except Exception:  # noqa: BLE001
+                    continue
+                answered = {k: v for k, v in got.items() if v and v.get("text")}
+                self.store.save_answers(answered)
+                job.update(state="succeeded", finished=_iso(_now()), answered=len(answered))
+                self.store.save_job(job)
+            elif state == "failed":
+                job.update(state="failed", finished=_iso(_now()))
+                self.store.save_job(job)
 
     def close(self) -> None:
         """At the end of the run: a job left running by an earlier attempt of
@@ -320,7 +393,7 @@ class BatchBroker:
                     self.backend.cancel(job["job"])
                 except Exception:  # noqa: BLE001 - best effort
                     pass
-                job.update(finished=_iso(_now()), state="cancelled (not picked up after a restart)")
+                job.update(finished=_iso(_now()), state=CANCELLED_UNUSED)
                 self.store.save_job(job)
 
 
@@ -414,7 +487,7 @@ class VertexBatchBackend:
 
     def poll(self, job: str) -> str:
         state = self._job(job).get("state", "")
-        if state == "JOB_STATE_SUCCEEDED":
+        if state in ("JOB_STATE_SUCCEEDED", "JOB_STATE_PARTIALLY_SUCCEEDED"):
             return "succeeded"
         if state in ("JOB_STATE_FAILED", "JOB_STATE_CANCELLED", "JOB_STATE_EXPIRED"):
             return "failed"
