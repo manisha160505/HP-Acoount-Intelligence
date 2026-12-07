@@ -1065,17 +1065,19 @@ Exa.read = _exa_read
 
 
 def read_is_the_article(c: dict, page: dict) -> bool:
-    """A page read from a Google News link is the headline's article: long
-    enough, not a consent wall, and its title or opening carries the headline
-    (a home page or an error page does not)."""
+    """A page read from a Google News link is the headline's article, by the
+    same bar as a search hit (same_article): long enough, not a consent wall,
+    and its own title at least 0.9 like the headline with the same figures
+    and acronyms. Review of #119: at 0.6, or with the headline merely in the
+    text, a CTO page passed for a CFO headline, the Texas plant for the
+    Vietnam one, and a section page whose list carried the headline. A page
+    without a title is not taken; the search by headline follows."""
     text = page.get("text") or ""
     if len(text) <= 300 or looks_like_consent_page(text):
         return False
     head = strip_publisher(c.get("title") or "")
-    if page.get("title") and similar(strip_publisher(page["title"]), head) >= 0.6:
-        return True
-    core = norm_title(head)[:40]
-    return len(core) >= 12 and core in norm_title(text[:1500])
+    title = strip_publisher(page.get("title") or "")
+    return bool(head and title) and similar(title, head) >= 0.9 and _key_tokens(title) == _key_tokens(head)
 
 
 _CONSENT = re.compile(r"\b(accept (all )?cookies|cookie (policy|settings|consent)|we use cookies|enable javascript|"
@@ -1365,14 +1367,28 @@ def row_id(url: str) -> str:
     """A short id for a row, repeated in the model's answer in place of the
     link (cost review: answers cost about 8 times what questions do per
     token, and a Google News link is about 100 tokens)."""
-    return "r" + hashlib.sha1(norm_url(url or "").encode("utf-8")).hexdigest()[:6]
+    return "r" + hashlib.sha1(norm_url(url or "").encode("utf-8")).hexdigest()[:10]
+
+
+def row_ids(urls: list[str]) -> list[str]:
+    """The ids of one request's rows: row_id, made unique within the request
+    if two different links ever share one (second review)."""
+    out, owner = [], {}
+    for i, url in enumerate(urls):
+        rid, key = row_id(url), norm_url(url or "")
+        if owner.get(rid, key) != key:
+            rid = "%s%d" % (rid, i)
+        owner.setdefault(rid, key)
+        out.append(rid)
+    return out
 
 
 def items_json(items: list[dict]) -> str:
+    ids = iter(row_ids([it["url"] for it in items if isinstance(it, dict) and "url" in it]))
     rows = []
     for it in items:
         if isinstance(it, dict) and "url" in it:
-            it = {"n": it.get("n"), "id": row_id(it["url"]), **{k: v for k, v in it.items() if k != "n"}}
+            it = {"n": it.get("n"), "id": next(ids), **{k: v for k, v in it.items() if k != "n"}}
         rows.append(it)
     return json.dumps(rows, ensure_ascii=False, indent=0)
 
@@ -1737,6 +1753,7 @@ def _echoed(res: dict | None, batch: list[dict]) -> dict[int, dict]:
     another is discarded, and that item is asked again in a smaller batch. With
     one item per call there is nothing to mix up, so the echo is not needed."""
     verdicts = {}
+    ids = row_ids([b.get("url") or "" for b in batch])
     items = (res or {}).get("items")
     for v in items if isinstance(items, list) else []:
         if not isinstance(v, dict):
@@ -1747,7 +1764,7 @@ def _echoed(res: dict | None, batch: list[dict]) -> dict[int, dict]:
             continue
         if not 0 <= n < len(batch):
             continue
-        if len(batch) > 1 and clean(v.get("id")) != row_id(batch[n]["url"]) \
+        if len(batch) > 1 and clean(v.get("id")) != ids[n] \
                 and norm_url(clean(v.get("url"))) != norm_url(batch[n]["url"]):
             continue
         verdicts[n] = v
@@ -2004,9 +2021,12 @@ def pmap(fn, items: list, workers: int = 6) -> list:
 
 
 # Headlines this alike, with the same figures and acronyms, within three days
-# are one story (review of #119: 0.6 alone made "ANZ appoints X as CFO" and
-# "... Y as CRO" one story).
-SAME_STORY_SIMILARITY = 0.75
+# are copies of one story: the bar a search hit must meet to be the article
+# (same_article). Review of #119: at 0.6, and then 0.75, different stories
+# ("ANZ appoints X as CFO" / "... Y as CRO"; a plant in Vietnam / in Texas)
+# were grouped. Anything less alike is checked as a story of its own, and
+# the merge step later joins reports of one event on what was validated.
+SAME_STORY_SIMILARITY = 0.9
 
 
 def same_story_groups(items: list[dict]) -> tuple[list[dict], dict[int, list[dict]]]:
@@ -2044,7 +2064,8 @@ def check_and_validate(gem: Gemini, exa: Exa, acc: dict, cands: list[dict], sinc
     the check on something about that copy, the next copy is looked up and
     checked (review of #119: they used to be dropped before the main copy was
     checked, so a story whose main copy failed was lost). When a copy passes,
-    the others become its supporting links."""
+    the others are logged as the same story; their links are not added as
+    supporting links, because they were not checked (second review)."""
     ready = [c for c in cands if not needs_text(c)]
     pending = validate(gem, acc, [c for c in cands if needs_text(c)], since, dropped, precheck=True)
     # Near the cost cap the local-language results are the ones left unread,
@@ -2098,11 +2119,7 @@ def check_and_validate(gem: Gemini, exa: Exa, acc: dict, cands: list[dict], sinc
         why = {norm_url(d.get("url") or ""): (d.get("reason") or "") for d in dropped[start:]}
         for story, i, c in readable:
             row = by_url.get(norm_url(c["url"]))
-            others = [o["url"] for j, o in enumerate(story) if j != i and o.get("url")]
             if row is not None:
-                if others:
-                    have = [u for u in (row.get("supporting_urls") or "").split(" | ") if u]
-                    row["supporting_urls"] = " | ".join(dict.fromkeys(have + others))
                 # Kept until the page check: if this copy fails it, these are
                 # tried next (retry_backups).
                 row["_backups"] = story[i + 1:]
@@ -3171,7 +3188,10 @@ def _fetch_account(acc: dict, args, out_root: Path, exa_key: str) -> dict:
 
     kept = check_and_validate(gem, exa, acc, cands, since, dropped, batched=True)
 
-    covered = {TOPIC_TO_GROUP[k["topic"]] for k in kept}
+    # A topic group with news already carried from history is covered: the
+    # paid fallback search is only for groups with nothing in the 12 months
+    # (second review: with the short window most groups looked empty).
+    covered = {TOPIC_TO_GROUP[k["topic"]] for k in kept} | carried_topic_groups(args, acc["account_slug"], since)
     empty_groups = [g for g in TOPIC_GROUPS if g not in covered]
     fallback_found = 0
     if empty_groups and not args.skip_fallback:
@@ -3583,6 +3603,15 @@ def known_headline(c: dict, known_titles: set) -> bool:
                for t, d in known_titles)
 
 
+def carried_topic_groups(args, slug: str, since: str) -> set:
+    """The topic groups of the history rows that are carried over."""
+    history, _from = history_file(args, slug)
+    if history is None:
+        return set()
+    topics = {from_previous(r)["topic"] for r in read_previous(history, since)}
+    return {TOPIC_TO_GROUP[t] for t in topics if t in TOPIC_TO_GROUP}
+
+
 def search_window(args, slug: str, since: str) -> tuple[set, set, str, str]:
     """(known links, known headlines, first day to search, why).
 
@@ -3663,6 +3692,7 @@ def finish_account(state: dict, args, out_root: Path) -> dict:
                 previous.append(p)
             else:
                 ignored_previous += 1
+    covered |= {TOPIC_TO_GROUP[p["topic"]] for p in previous if p["topic"] in TOPIC_TO_GROUP}
     combined = merge_events(gem, kept + previous, acc, dropped)
     combined.sort(key=lambda it: it["event_date"], reverse=True)
     rows = [to_row(acc, it) for it in combined]
