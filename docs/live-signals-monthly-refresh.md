@@ -44,11 +44,21 @@ file.
   in the carried rows are skipped.
 - **The whole year is searched** when there is no history; when the history has
   no validated rows (for example the one-off export); when the history run's date
-  can't be told; when that run reached its cost cap, had errors, or left stories
-  unchecked (`skipped_cap`, `not_checked`, `skipped_limit`); or with `--full-year`.
-- **Not retried:** a headline whose article could not be found
-  (`no_article_text`) is not searched for again once it is older than the window.
-  Run with `--full-year` to search the whole year again.
+  can't be told; or with `--full-year`.
+- **The last run's window is searched again** (from that run's own start) when it
+  reached its cost cap or search share, had errors, or left stories unchecked
+  (`skipped_cap`, `not_checked`, `skipped_limit`). A month that was itself such a
+  second try isn't tried a third time.
+- **Not retried:** a story dropped once (article not found yet, date not
+  confirmed, a consent page, indexed late) is not looked at again once it is
+  older than the window. To give such stories another chance, set
+  `LIVE_SIGNALS_FULL_YEAR_MONTHS="1 4 7 10"` (or `1,4,7,10`) in the env file:
+  in those months every account searches the whole year. Each such month costs
+  about as much as the first month (USD 200–220), so four a year add roughly
+  USD 25–30 a month on average. Off by default; a value that isn't a month stops
+  the run with an error.
+- **Fallback search:** Google Search through Gemini runs only for topic groups
+  with no news at all in the 12 months, counting the rows carried from history.
 - Each account's `report.json` shows `search_from` and `search_window` (why).
 
 ## One-time setup on the VM
@@ -198,18 +208,25 @@ filter, pre-check, evidence, merging, Google Search) stays as normal calls.
   requests are sent changes.
 - **Retries are normal calls:** an answer the batch didn't give, mixed up or that
   isn't JSON is asked again the usual way, without another batch round.
-- **Fallback:** a batch that fails, or isn't done after 24 hours
-  (`LIVE_SIGNALS_BATCH_TIMEOUT_HOURS`), is cancelled and its requests are
-  answered by normal calls, so the month still finishes.
+- **Fallback:** a batch that fails, can't be reached (a 4xx answer, or 5 errors
+  in a row), or isn't done after 6 hours (`LIVE_SIGNALS_BATCH_TIMEOUT_HOURS`), is
+  cancelled and its requests are answered by normal calls, so the month still
+  finishes. Batching then stays off for the rest of the run, and for a restart
+  of it, so nothing is sent twice.
 - **Resume:** every answer is saved in `<run>/_batches/answers.jsonl` and every
   job in `_batches/jobs.json`, so a restarted run doesn't resend what was
-  answered, and picks up a job still running instead of sending it again.
+  answered (and doesn't charge it again), and picks up a job still running
+  instead of sending it again. The prompts carry the run's own start day
+  (`run_day.txt`), so this holds for a restart on a later day too. A job left
+  running by an earlier attempt and not picked up is cancelled at the end.
 - **Report:** each account's `gemini_batch_calls`, `gemini_batch_usd` (at half
   price) and `batch_wait_minutes`; `batch_report.json` lists each batch's
   requests, answers, fallbacks and minutes.
-- **Run time:** a batch usually takes minutes to a few hours, so the run takes
-  longer. With batch mode set in the env file, `install-live-signals-timer.sh`
-  allows the service 60 hours instead of 12 (re-run it after switching).
+- **Run time:** a batch usually takes minutes (about 5 in the 3-account test),
+  so the run takes a little longer. With batch mode set in the env file,
+  `install-live-signals-timer.sh` allows the service 12h of normal work, plus two
+  batch rounds of up to the timeout, plus 4h: 30 hours with the 6-hour default
+  (re-run it after switching or changing the timeout).
 
 Setup, in `~/.hp-live-signals.env` (then re-run `deploy/install-live-signals-timer.sh`):
 

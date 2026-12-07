@@ -1065,17 +1065,36 @@ Exa.read = _exa_read
 
 
 def read_is_the_article(c: dict, page: dict) -> bool:
-    """A page read from a Google News link is the headline's article: long
-    enough, not a consent wall, and its title or opening carries the headline
-    (a home page or an error page does not)."""
+    """A page read from a Google News link is the headline's article, by the
+    same bar as a search hit (same_article): long enough, not a consent wall,
+    and its own title at least 0.9 like the headline with the same figures
+    and acronyms. Review of #119: at 0.6, or with the headline merely in the
+    text, a CTO page passed for a CFO headline, the Texas plant for the
+    Vietnam one, and a section page whose list carried the headline. A page
+    without a title is not taken; the search by headline follows."""
     text = page.get("text") or ""
     if len(text) <= 300 or looks_like_consent_page(text):
         return False
     head = strip_publisher(c.get("title") or "")
-    if page.get("title") and similar(strip_publisher(page["title"]), head) >= 0.6:
-        return True
-    core = norm_title(head)[:40]
-    return len(core) >= 12 and core in norm_title(text[:1500])
+    return bool(head) and any(similar(t, head) >= 0.9 and _key_tokens(t) == _key_tokens(head)
+                              for t in title_variants(page.get("title") or ""))
+
+
+# An outlet or section after a page title: " - Nikkei", " | Business | The
+# Guardian", "：日本経済新聞" (independent review: those failed the 0.9 bar and
+# went to the paid search).
+_TITLE_SUFFIX = re.compile(r"(?:\s+[-|–—]\s+|\s*[：｜]\s*)[^-|–—：｜]{1,60}$")
+
+
+def title_variants(title: str) -> list[str]:
+    """A page title as given, then without its last one and two suffixes."""
+    out = [clean(title)]
+    for _ in range(2):
+        shorter = _TITLE_SUFFIX.sub("", out[-1]).strip()
+        if not shorter or shorter == out[-1]:
+            break
+        out.append(shorter)
+    return [t for t in out if t]
 
 
 _CONSENT = re.compile(r"\b(accept (all )?cookies|cookie (policy|settings|consent)|we use cookies|enable javascript|"
@@ -1233,14 +1252,30 @@ class Gemini:
         broker = getattr(self, "batch", None)
         if broker is None or self.meter.at_hard_cap():
             return pmap(self._json_plain, requests, workers=GEMINI_PARALLEL)
-        models = [m or self.settings.chat_model for _s, _u, m in requests]
-        answers = broker.ask([(m, s_, u) for m, (s_, u, _m) in zip(models, requests)])
+        # The cost cap per request (#120 review): only the requests the cap
+        # still allows, by an estimate of their cost, go into the batch; the
+        # rest are asked the usual way, which stops at the cap.
+        room = (self.meter.cap_usd - self.meter.total_usd()) if self.meter.cap_usd else float("inf")
+        batched = []
+        for i, (s_, u, _m) in enumerate(requests):
+            est = ((len(s_) + len(u)) / 4 * GEMINI_IN_PER_M + 1500 * GEMINI_OUT_PER_M) / 1e6 \
+                * gemini_batch.BATCH_PRICE_SHARE
+            if est > room:
+                break
+            room -= est
+            batched.append(i)
+        models = [requests[i][2] or self.settings.chat_model for i in batched]
+        answers = broker.ask([(m, requests[i][0], requests[i][1]) for m, i in zip(models, batched)])
+        got_by = dict(zip(batched, answers))
         out: list[dict | None] = [None] * len(requests)
         again = []
         waited = 0.0
-        for i, ((system, user, model), got) in enumerate(zip(requests, answers)):
+        for i, (system, _user, _model) in enumerate(requests):
+            got = got_by.get(i)
             parsed = parse_json(got["text"]) if got else None
-            if got:
+            if got and not got.get("paid"):
+                # An answer saved earlier (a restart, or another account's
+                # identical request) was paid for then.
                 waited = max(waited, float(got.get("waited_s") or 0))
                 tin, tout = int(got.get("tokens_in") or 0), int(got.get("tokens_out") or 0)
                 usd = (tin * GEMINI_IN_PER_M + tout * GEMINI_OUT_PER_M) / 1e6 * gemini_batch.BATCH_PRICE_SHARE
@@ -1365,14 +1400,28 @@ def row_id(url: str) -> str:
     """A short id for a row, repeated in the model's answer in place of the
     link (cost review: answers cost about 8 times what questions do per
     token, and a Google News link is about 100 tokens)."""
-    return "r" + hashlib.sha1(norm_url(url or "").encode("utf-8")).hexdigest()[:6]
+    return "r" + hashlib.sha1(norm_url(url or "").encode("utf-8")).hexdigest()[:10]
+
+
+def row_ids(urls: list[str]) -> list[str]:
+    """The ids of one request's rows: row_id, made unique within the request
+    if two different links ever share one (second review)."""
+    out, owner = [], {}
+    for i, url in enumerate(urls):
+        rid, key = row_id(url), norm_url(url or "")
+        if owner.get(rid, key) != key:
+            rid = "%s%d" % (rid, i)
+        owner.setdefault(rid, key)
+        out.append(rid)
+    return out
 
 
 def items_json(items: list[dict]) -> str:
+    ids = iter(row_ids([it["url"] for it in items if isinstance(it, dict) and "url" in it]))
     rows = []
     for it in items:
         if isinstance(it, dict) and "url" in it:
-            it = {"n": it.get("n"), "id": row_id(it["url"]), **{k: v for k, v in it.items() if k != "n"}}
+            it = {"n": it.get("n"), "id": next(ids), **{k: v for k, v in it.items() if k != "n"}}
         rows.append(it)
     return json.dumps(rows, ensure_ascii=False, indent=0)
 
@@ -1612,7 +1661,7 @@ def resolve(c: dict, exa: Exa, since: str) -> dict:
         page = exa.read(c["url"])
         if page and read_is_the_article(c, page):
             feed_date = (c.get("found_by") or "").startswith("google_news") and c["published"]
-            return {**c, "text": page["text"], "read_direct": True,
+            return {**c, "text": page["text"], "read_direct": True, "read_title": page.get("title") or "",
                     "published": feed_date or page.get("published") or c["published"],
                     "date_from": "feed" if feed_date else ("exa" if page.get("published") else c.get("date_from", "")),
                     "publisher": c.get("publisher_site") or c.get("publisher") or ""}
@@ -1723,15 +1772,30 @@ def gemini_many(gem, requests: list[tuple[str, str, str]]) -> list[dict | None]:
     return [gem.json(s_, u, model=m) if m else gem.json(s_, u) for s_, u, m in requests]
 
 
+# The day the run started, written into the prompts that say "Today". A run
+# resumed on a later day sends the same prompts, so the answers saved for them
+# are used and no batch is sent twice (#120 review). Set by main().
+RUN_DAY: list = []
+
+
+def run_day() -> str:
+    return RUN_DAY[0] if RUN_DAY else now().date().isoformat()
+
+
+def window_start() -> str:
+    """The first day of the 12 months, counted from the run's own day."""
+    return (datetime.fromisoformat(run_day()) - timedelta(days=WINDOW_DAYS)).date().isoformat()
+
+
 def _judge_user(acc: dict, batch: list[dict]) -> str:
-    return account_brief(acc) + "\nToday (UTC): %s\n\nItems:\n" % now().date().isoformat() + items_json(
+    return account_brief(acc) + "\nToday (UTC): %s\n\nItems:\n" % run_day() + items_json(
         [{"n": i, "url": c["url"], "headline": c["title"], "outlet": c["publisher"],
           "published_metadata_may_be_wrong": c["published"] or "unknown",
           "article_text": (c.get("text") or "(no article text available)")[:2500]} for i, c in enumerate(batch)])
 
 
 def _judge(gem: Gemini, system: str, acc: dict, batch: list[dict], model: str = "") -> dict[int, dict]:
-    user = account_brief(acc) + "\nToday (UTC): %s\n\nItems:\n" % now().date().isoformat() + items_json(
+    user = account_brief(acc) + "\nToday (UTC): %s\n\nItems:\n" % run_day() + items_json(
         [{"n": i, "url": c["url"], "headline": c["title"], "outlet": c["publisher"],
           "published_metadata_may_be_wrong": c["published"] or "unknown",
           "article_text": (c.get("text") or "(no article text available)")[:2500]} for i, c in enumerate(batch)])
@@ -1747,6 +1811,7 @@ def _echoed(res: dict | None, batch: list[dict]) -> dict[int, dict]:
     another is discarded, and that item is asked again in a smaller batch. With
     one item per call there is nothing to mix up, so the echo is not needed."""
     verdicts = {}
+    ids = row_ids([b.get("url") or "" for b in batch])
     items = (res or {}).get("items")
     for v in items if isinstance(items, list) else []:
         if not isinstance(v, dict):
@@ -1757,7 +1822,7 @@ def _echoed(res: dict | None, batch: list[dict]) -> dict[int, dict]:
             continue
         if not 0 <= n < len(batch):
             continue
-        if len(batch) > 1 and clean(v.get("id")) != row_id(batch[n]["url"]) \
+        if len(batch) > 1 and clean(v.get("id")) != ids[n] \
                 and norm_url(clean(v.get("url"))) != norm_url(batch[n]["url"]):
             continue
         verdicts[n] = v
@@ -2014,9 +2079,12 @@ def pmap(fn, items: list, workers: int = 6) -> list:
 
 
 # Headlines this alike, with the same figures and acronyms, within three days
-# are one story (review of #119: 0.6 alone made "ANZ appoints X as CFO" and
-# "... Y as CRO" one story).
-SAME_STORY_SIMILARITY = 0.75
+# are copies of one story: the bar a search hit must meet to be the article
+# (same_article). Review of #119: at 0.6, and then 0.75, different stories
+# ("ANZ appoints X as CFO" / "... Y as CRO"; a plant in Vietnam / in Texas)
+# were grouped. Anything less alike is checked as a story of its own, and
+# the merge step later joins reports of one event on what was validated.
+SAME_STORY_SIMILARITY = 0.9
 
 
 def same_story_groups(items: list[dict]) -> tuple[list[dict], dict[int, list[dict]]]:
@@ -2054,7 +2122,8 @@ def check_and_validate(gem: Gemini, exa: Exa, acc: dict, cands: list[dict], sinc
     the check on something about that copy, the next copy is looked up and
     checked (review of #119: they used to be dropped before the main copy was
     checked, so a story whose main copy failed was lost). When a copy passes,
-    the others become its supporting links."""
+    the others are logged as the same story; their links are not added as
+    supporting links, because they were not checked (second review)."""
     ready = [c for c in cands if not needs_text(c)]
     pending = validate(gem, acc, [c for c in cands if needs_text(c)], since, dropped, precheck=True)
     # Near the cost cap the local-language results are the ones left unread,
@@ -2108,18 +2177,17 @@ def check_and_validate(gem: Gemini, exa: Exa, acc: dict, cands: list[dict], sinc
         why = {norm_url(d.get("url") or ""): (d.get("reason") or "") for d in dropped[start:]}
         for story, i, c in readable:
             row = by_url.get(norm_url(c["url"]))
-            others = [o["url"] for j, o in enumerate(story) if j != i and o.get("url")]
             if row is not None:
-                if others:
-                    have = [u for u in (row.get("supporting_urls") or "").split(" | ") if u]
-                    row["supporting_urls"] = " | ".join(dict.fromkeys(have + others))
                 # Kept until the page check: if this copy fails it, these are
                 # tried next (retry_backups).
                 row["_backups"] = story[i + 1:]
                 log_copies(story, i, "same_story_as (%s)" % (c.get("title") or "")[:80])
                 continue
             reason = why.get(norm_url(c["url"]), "")
-            if reason.split(" (")[0] in STORY_REJECTIONS or i + 1 >= len(story):
+            # The next copy is tried only for a failure about this copy: a
+            # model error or the cost cap would fail it the same way.
+            if reason.split(" (")[0] in STORY_REJECTIONS or reason.startswith(("not_checked", "skipped_cap")) \
+                    or i + 1 >= len(story):
                 log_copies(story, i, "same_story_as (%s), rejected: %s" % ((c.get("title") or "")[:60],
                                                                            reason.split(" (")[0]))
             else:
@@ -3141,7 +3209,9 @@ def _fetch_account(acc: dict, args, out_root: Path, exa_key: str) -> dict:
     exa = Exa(exa_key, meter, raw)
     gem = Gemini(meter)
     gem.batch = getattr(args, "batch_broker", None)
-    since = (now() - timedelta(days=WINDOW_DAYS)).date().isoformat()
+    # From the run's own day: the validation prompt carries this cutoff, and a
+    # run resumed on a later day must send the same prompts (#120 review).
+    since = window_start()
     dropped: list[dict] = []
     started = time.time()
     limit = getattr(args, "resolve_limit", RESOLVE_LIMIT) or 0
@@ -3181,7 +3251,10 @@ def _fetch_account(acc: dict, args, out_root: Path, exa_key: str) -> dict:
 
     kept = check_and_validate(gem, exa, acc, cands, since, dropped, batched=True)
 
-    covered = {TOPIC_TO_GROUP[k["topic"]] for k in kept}
+    # A topic group with news already carried from history is covered: the
+    # paid fallback search is only for groups with nothing in the 12 months
+    # (second review: with the short window most groups looked empty).
+    covered = {TOPIC_TO_GROUP[k["topic"]] for k in kept} | carried_topic_groups(args, acc["account_slug"], since)
     empty_groups = [g for g in TOPIC_GROUPS if g not in covered]
     fallback_found = 0
     if empty_groups and not args.skip_fallback:
@@ -3555,16 +3628,22 @@ def history_run_day(args, slug: str, history: Path) -> str:
     return ""
 
 
-# Stories a run left unchecked: they are found again only by a full-year search.
+# The note of a month that searched the last run's window again.
+RETRY_NOTE = "again from the last run's start"
+# Stories a run left unchecked: they are found again only by searching again.
 _UNFINISHED_REASONS = ("skipped_cap", "not_checked", "skipped_limit")
 
 
 def history_unfinished(history: Path) -> str:
     """Why the history run may have left news unchecked, or "" (review of #119:
-    what it skipped is older than the next run's recent days)."""
+    what it skipped is older than the next run's recent days). A run with no
+    report (an older run) is judged by its saved fetch."""
     rep_ = _read_json(history.parent / "report.json")
     if not rep_:
-        return ""
+        saved = _read_json(history.parent / FETCHED)
+        if saved.get("capped") or int(saved.get("skipped_cap") or 0) > 0:
+            return "the last run reached its cost cap"
+        return "the last run had errors" if saved.get("errors") else ""
     if rep_.get("capped") == "yes" or rep_.get("searching_stopped_early") == "yes" \
             or int(rep_.get("searches_skipped_at_cap") or 0) > 0:
         return "the last run reached its cost cap"
@@ -3593,6 +3672,15 @@ def known_headline(c: dict, known_titles: set) -> bool:
                for t, d in known_titles)
 
 
+def carried_topic_groups(args, slug: str, since: str) -> set:
+    """The topic groups of the history rows that are carried over."""
+    history, _from = history_file(args, slug)
+    if history is None:
+        return set()
+    topics = {from_previous(r)["topic"] for r in read_previous(history, since)}
+    return {TOPIC_TO_GROUP[t] for t in topics if t in TOPIC_TO_GROUP}
+
+
 def search_window(args, slug: str, since: str) -> tuple[set, set, str, str]:
     """(known links, known headlines, first day to search, why).
 
@@ -3617,10 +3705,19 @@ def search_window(args, slug: str, since: str) -> tuple[set, set, str, str]:
         return known_urls, known_titles, since, "whole year (no validated rows in the history)"
     if getattr(args, "full_year", False):
         return known_urls, known_titles, since, "whole year (--full-year)"
+    day = history_run_day(args, slug, history)
     unfinished = history_unfinished(history)
     if unfinished:
-        return known_urls, known_titles, since, "whole year (%s)" % unfinished
-    day = history_run_day(args, slug, history)
+        # The last run's own window is searched again, so what it skipped gets
+        # its chance; not the whole year every time (independent review: one
+        # error, or a busy account passing the search share, kept accounts on
+        # whole-year searches month after month). A run that was itself such
+        # a second try is not tried a third time.
+        last = _read_json(history.parent / "report.json")
+        last_from = iso_date(last.get("search_from")) or iso_date(_read_json(history.parent / FETCHED).get("since"))
+        if not str(last.get("search_window") or "").startswith(RETRY_NOTE):
+            start = max(since, last_from) if last_from else since
+            return known_urls, known_titles, start, "%s %s (%s)" % (RETRY_NOTE, start, unfinished)
     if not day:
         return known_urls, known_titles, since, "whole year (date of the last run unknown)"
     start = (datetime.fromisoformat(day) - timedelta(days=HISTORY_MARGIN_DAYS)).date().isoformat()
@@ -3673,6 +3770,7 @@ def finish_account(state: dict, args, out_root: Path) -> dict:
                 previous.append(p)
             else:
                 ignored_previous += 1
+    covered |= {TOPIC_TO_GROUP[p["topic"]] for p in previous if p["topic"] in TOPIC_TO_GROUP}
     combined = merge_events(gem, kept + previous, acc, dropped)
     combined.sort(key=lambda it: it["event_date"], reverse=True)
     rows = [to_row(acc, it) for it in combined]
@@ -3724,8 +3822,8 @@ def finish_account(state: dict, args, out_root: Path) -> dict:
         "exa_usd": round(meter.exa_usd, 4),
         "rss_calls": meter.rss_calls,
         "gemini_calls": meter.gemini_calls,
-        "gemini_tokens_in": meter.gemini_in,
-        "gemini_tokens_out": meter.gemini_out,
+        "gemini_tokens_in": meter.gemini_in + meter.batch_in,
+        "gemini_tokens_out": meter.gemini_out + meter.batch_out,
         "gemini_usd": round(meter.gemini_usd(), 4),
         "gemini_batch_calls": meter.batch_calls,
         "gemini_batch_usd": round(meter.batch_usd(), 4),
@@ -3864,13 +3962,16 @@ def make_batch_broker(args, out_root: Path):
         print("WARNING: batch mode %s not available (%s); using normal calls" % (mode, exc), flush=True)
         return None
     store = gemini_batch.BatchStore(out_root / "_batches")
-    return gemini_batch.BatchBroker(backend, store, slots=max(1, args.workers),
-                                    timeout_s=args.batch_timeout_hours * 3600, poll_s=args.batch_poll_seconds)
+    broker = gemini_batch.BatchBroker(backend, store, slots=max(1, args.workers),
+                                      timeout_s=args.batch_timeout_hours * 3600, poll_s=args.batch_poll_seconds)
+    broker.recover()
+    return broker
 
 
 def write_batch_report(out_root: Path, broker) -> None:
     """Each batch of this run: requests, answered, sent to normal calls, how
     long it took (also in _batches/jobs.json with its id)."""
+    broker.close()
     write_json(out_root / "batch_report.json", broker.batches)
     for b in broker.batches:
         print("  batch %s: %s requests, %s answered, %s by normal calls, %s min (%s)" % (
@@ -3904,7 +4005,7 @@ def main() -> None:
                     help="Gemini batch mode for the full validation and the headline check: off or vertex "
                          "(LIVE_SIGNALS_BATCH_BUCKET, _LOCATION, _PROJECT; the VM's service account)")
     ap.add_argument("--batch-timeout-hours", type=float,
-                    default=float(env_setting("LIVE_SIGNALS_BATCH_TIMEOUT_HOURS") or 24),
+                    default=float(env_setting("LIVE_SIGNALS_BATCH_TIMEOUT_HOURS") or 6),
                     help="a batch not done after this long is cancelled and sent as normal calls")
     ap.add_argument("--batch-poll-seconds", type=float, default=30.0)
     ap.add_argument("--full-year", action="store_true",
@@ -3937,6 +4038,15 @@ def main() -> None:
     out_root = Path(args.out) if args.out else REPO / "live_signals_runs" / now().strftime("run_%Y%m%dT%H%M%SZ")
     out_root.mkdir(parents=True, exist_ok=True)
     print("Writing to %s" % out_root, flush=True)
+    day_file = out_root / "run_day.txt"
+    try:
+        day = iso_date(day_file.read_text(encoding="utf-8").strip())
+    except OSError:
+        day = ""
+    if not day:
+        day = now().date().isoformat()
+        day_file.write_text(day, encoding="utf-8")
+    RUN_DAY[:] = [day]
 
     reports: list[dict] = []
     lock = threading.Lock()
