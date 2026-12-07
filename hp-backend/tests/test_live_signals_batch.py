@@ -26,7 +26,9 @@ import gemini_batch as gb
 class Backend:
     """Answers every request with {"echo": <user prompt>}; its jobs end in `end`."""
 
-    def __init__(self, end="succeeded"):
+    def __init__(self, end="succeeded", partial=None, refuse_cancel=False):
+        # partial: the keys a job that did not succeed had still finished.
+        self.partial, self.refuse_cancel = partial, refuse_cancel
         self.end, self.sent, self.cancelled, self.polled = end, [], [], []
         self.jobs = {}
 
@@ -43,11 +45,17 @@ class Backend:
         # Only the requests this job carries (a job from before a restart:
         # the ones the caller says it carries).
         carried = self.jobs.get(job, set(batch))
+        if self.end != "succeeded":
+            if self.partial is None:
+                raise RuntimeError("the job reports no output folder")
+            carried = carried & set(self.partial)
         return {k: {"text": json.dumps({"echo": r.get("user", k)}), "tokens_in": 100, "tokens_out": 10}
                 for k, r in batch.items() if k in carried}
 
     def cancel(self, job):
         self.cancelled.append(job)
+        if self.refuse_cancel:
+            raise _HttpError(403)
 
 
 def _broker(tmp_path, backend, **kw):
@@ -98,7 +106,7 @@ def test_an_account_still_working_holds_the_batch_until_it_finishes(tmp_path):
 
 
 def test_a_failed_or_slow_batch_is_answered_by_normal_calls(tmp_path):
-    for end, kw, state in (("failed", {}, "failed"), ("running", {"timeout_s": 0.1}, "timed out")):
+    for end, kw, state in (("failed", {}, "failed"), ("running", {"timeout_s": 0.1, "cancel_grace_s": 0.05}, "timed out")):
         backend, out = Backend(end), {}
         broker = _broker(tmp_path / end, backend, **kw)
         _member(broker, [_req("x")], out, "x")
@@ -249,7 +257,7 @@ def test_no_access_fails_at_once_instead_of_waiting_for_the_deadline(tmp_path):
     class NoAccess(Backend):
         def poll(self, job):
             raise _HttpError(403)
-    backend, out = NoAccess(), {}
+    backend, out = NoAccess("failed"), {}
     broker = _broker(tmp_path, backend, timeout_s=3600)
     started = time.time()
     _member(broker, [_req("x")], out, "x")
@@ -385,7 +393,10 @@ def test_a_restart_harvests_a_finished_job_and_does_not_count_an_unneeded_one_as
     assert done_key in store.answers and store.jobs[0]["state"] == "succeeded"
     out = {}
     _member(broker, [_req("done")], out, "x")
-    assert backend.sent == [] and out["x"][0]["paid"]
+    assert backend.sent == [] and not out["x"][0].get("paid")      # harvested: charged once, now
+    again = {}
+    _member(broker, [_req("done")], again, "y")
+    assert again["y"][0]["paid"]
     store.save_job({"job": "job-left", "keys": ["k-unused"], "requests": 1, "sent_ts": time.time(),
                     "finished": "", "state": "running"})
     broker.close()
@@ -397,6 +408,11 @@ def test_a_short_outage_does_not_end_batching_but_a_long_one_does(tmp_path, monk
         def __init__(self, errors):
             super().__init__()
             self.errors = errors
+
+        def results(self, job, batch):
+            if self.errors:                 # the service is still down: no output readable
+                raise RuntimeError("service unavailable")
+            return super().results(job, batch)
 
         def poll(self, job):
             if self.errors:
@@ -441,3 +457,290 @@ def test_a_restart_on_a_later_day_sends_the_same_requests(monkeypatch):
         system = fetch.VALIDATE_SYSTEM.format(cutoff=fetch.window_start(), topics=", ".join(fetch.PERIPHERAL_AREAS))
         keys.append(gb.request_key("m", system, fetch._judge_user(acc, item)))
     assert keys[0] == keys[1]
+
+
+# --- fixes for the review of #120 ------------------------------------------------------
+
+def test_the_oldest_request_deadline_sends_while_one_member_is_stuck(tmp_path):
+    backend, out = Backend(), {}
+    broker = _broker(tmp_path, backend, max_wait_s=0.3)
+    broker.join()                                   # a stuck account: never asks, never leaves
+    t = threading.Thread(target=_member, args=(broker, [_req("x")], out, "x"))
+    t.start()
+    t.join(10)
+    assert not t.is_alive() and len(backend.sent) == 1 and out["x"][0]
+    broker.leave()
+
+
+def test_answers_a_cancelled_job_finished_are_used_and_only_the_rest_fall_back(tmp_path):
+    done = gb.request_key(*_req("a"))
+    backend, out = Backend("running", partial={done}), {}
+    broker = _broker(tmp_path, backend, timeout_s=0.1, cancel_grace_s=0.05)
+    _member(broker, [_req("a"), _req("b")], out, "x")
+    assert backend.cancelled == ["job1"]
+    assert json.loads(out["x"][0]["text"])["echo"] == "a" and out["x"][1] is None
+    assert broker.batches[0]["answered"] == 1 and broker.batches[0]["fallback"] == 1
+    assert broker.disabled and done in broker.store.answers
+
+
+def test_recover_cancels_a_job_still_running_and_keeps_batching_on(tmp_path):
+    store = gb.BatchStore(tmp_path / "_batches")
+    store.save_job({"job": "old", "keys": ["k"], "requests": 1, "sent_ts": time.time(),
+                    "finished": "", "state": "running"})
+    backend = Backend("running")
+    broker = gb.BatchBroker(backend, store, slots=1, poll_s=0.01, settle_s=0.05, cancel_grace_s=0.05)
+    broker.recover()
+    assert backend.cancelled == ["old"] and store.jobs[0]["state"] == gb.CANCELLED_UNUSED
+    assert store.jobs[0]["finished"] and not broker.disabled
+    # Not resumed later, and closing does not cancel it again.
+    broker.close()
+    assert backend.cancelled == ["old"]
+
+
+def test_recover_turns_batching_off_after_a_failed_old_job_but_not_a_saved_one(tmp_path):
+    store = gb.BatchStore(tmp_path / "_batches")
+    store.save_job({"job": "old", "keys": ["k"], "finished": "", "state": "running"})
+    broker = gb.BatchBroker(Backend("failed"), store, slots=1)
+    assert not broker.disabled
+    broker.recover()
+    assert broker.disabled
+    ok = gb.BatchStore(tmp_path / "ok" / "_batches")
+    ok.save_job({"job": "j", "keys": [], "finished": "now", "state": "succeeded (answers not saved: disk)"})
+    assert not ok.failed_before()
+
+
+def test_answers_recover_harvested_are_charged_once(tmp_path):
+    store = gb.BatchStore(tmp_path / "_batches")
+    key = gb.request_key(*_req("done"))
+    store.save_job({"job": "job-done", "keys": [key], "requests": 1, "finished": "", "state": "running"})
+    broker = gb.BatchBroker(Backend(), store, slots=1, poll_s=0.01, settle_s=0.05)
+    broker.recover()
+    broker.join()
+    try:
+        first = broker.ask([_req("done")])[0]
+        second = broker.ask([_req("done")])[0]
+    finally:
+        broker.leave()
+    assert not first.get("paid") and second["paid"]
+
+
+def test_a_key_answered_or_in_flight_is_not_sent_again(tmp_path):
+    backend, out = Backend(), {}
+    broker = _broker(tmp_path, backend)
+    # Two accounts ask the same request at the same time: one send, both answered.
+    threads = [threading.Thread(target=_member, args=(broker, [_req("same")], out, n)) for n in "ab"]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert len(backend.sent) == 1 and len(backend.sent[0]) == 1 and out["a"][0] and out["b"][0]
+    # Asked again once answered: no new job.
+    _member(broker, [_req("same")], out, "c")
+    assert len(backend.sent) == 1 and out["c"][0]
+    # A key already pooled or in flight is not pooled twice.
+    key = gb.request_key(*_req("busy"))
+    broker.inflight = {key}
+    broker.join()
+    t = threading.Thread(target=lambda: out.update(d=broker.ask([_req("busy")])))
+    t.start()
+    time.sleep(0.2)
+    assert key not in broker.pending
+    with broker.cv:
+        broker.answers[key] = {"text": "{}", "tokens_in": 1, "tokens_out": 1}
+        broker.inflight = set()
+        broker.cv.notify_all()
+    t.join(10)
+    broker.leave()
+    assert out["d"][0] and len(backend.sent) == 1
+
+
+def test_a_storage_error_in_recover_falls_back_to_normal_calls(tmp_path, monkeypatch):
+    store = gb.BatchStore(tmp_path / "_batches")
+    store.save_job({"job": "job-done", "keys": ["k"], "requests": 1, "finished": "", "state": "running"})
+    broker = gb.BatchBroker(Backend(), store, slots=1, poll_s=0.01, settle_s=0.05)
+
+    def broken(*_a, **_kw):
+        raise OSError("disk full")
+    monkeypatch.setattr(store, "save_answers", broken)
+    broker.recover()
+    out = {}
+    _member(broker, [_req("x")], out, "x")
+    assert broker.disabled and out["x"] == [None]
+
+
+def test_make_batch_broker_survives_a_recover_error(tmp_path, monkeypatch):
+    import app.config.settings as cfg
+    monkeypatch.setattr(cfg, "ENV_FILES", ())
+    monkeypatch.setenv("LIVE_SIGNALS_BATCH_BUCKET", "b")
+    monkeypatch.setattr(gb, "VertexBatchBackend", lambda *_a, **_kw: Backend())
+
+    def boom(self):
+        raise RuntimeError("broken")
+    monkeypatch.setattr(gb.BatchBroker, "recover", boom)
+    args = SimpleNamespace(batch="vertex", workers=1, batch_timeout_hours=1, batch_poll_seconds=1)
+    broker = fetch.make_batch_broker(args, tmp_path)
+    assert broker is not None and broker.disabled
+
+
+def test_a_mixed_output_file_is_read_per_key():
+    def line(key, text="{}", **extra):
+        return json.dumps({"request": {"labels": {"key": key}},
+                           "response": {"candidates": [{"content": {"parts": [{"text": text}]}}]}, **extra})
+    files = {"runs/r/output/a.jsonl": "\n".join([
+        line("k1", "first"), "not json", json.dumps({"request": {"labels": {"key": "k2"}}, "status": "boom"}),
+        line("unknown"), line("k1", "second")]),
+        "runs/r/output/b.jsonl": line("k3", "third"),
+        "runs/r/output/errors.txt": "ignored"}
+
+    class Http:
+        def get(self, url, params=None, **_kw):
+            if "batchPredictionJobs" in url:
+                return SimpleNamespace(raise_for_status=lambda: None,
+                                       json=lambda: {"outputInfo": {"gcsOutputDirectory": "gs://b/runs/r/output"}})
+            if params and "alt" in params:
+                name = url.rsplit("/o/", 1)[1]
+                assert "/" not in name                      # the object name is fully quoted
+                return SimpleNamespace(raise_for_status=lambda: None,
+                                       text=files[name.replace("%2F", "/")])
+            return SimpleNamespace(raise_for_status=lambda: None,
+                                   json=lambda: {"items": [{"name": n} for n in files]})
+    got = gb.VertexBatchBackend("p", "us-central1", "b", session=Http()).results(
+        "projects/p/locations/us-central1/batchPredictionJobs/1", {"k1": {}, "k2": {}, "k3": {}})
+    assert set(got) == {"k1", "k3"} and got["k1"]["text"] == "second" and got["k3"]["text"] == "third"
+
+
+def test_a_job_with_two_models_is_split_and_submit_refuses_a_mixed_one(tmp_path):
+    backend, out = Backend(), {}
+    broker = _broker(tmp_path, backend)
+    _member(broker, [("google/gemini-2.5-flash", "s", "a"), ("google/gemini-2.5-pro", "s", "b")], out, "x")
+    assert len(backend.sent) == 2 and all(out["x"])
+    vb = gb.VertexBatchBackend("p", "us-central1", "b", session=SimpleNamespace())
+    try:
+        vb.submit({"k1": {"model": "m1", "system": "", "user": ""}, "k2": {"model": "m2", "system": "", "user": ""}})
+        raise AssertionError("expected an error")
+    except ValueError:
+        pass
+
+
+# --- second round of review fixes ------------------------------------------------------
+
+def test_a_request_asked_during_a_send_goes_in_the_next_round_without_an_age_send(tmp_path):
+    class Slow(Backend):
+        def submit(self, batch):
+            time.sleep(0.4)             # a send in flight (0.3 - 0.7s) while b asks at 0.45s
+            return super().submit(batch)
+    backend, out = Slow(), {}
+    broker = _broker(tmp_path, backend, max_wait_s=0.3)
+    broker.join()                       # a stuck account: only inactivity can send
+    ta = threading.Thread(target=_member, args=(broker, [_req("a")], out, "a"))
+    tb = threading.Thread(target=_member, args=(broker, [_req("b")], out, "b"), kwargs={"delay": 0.45})
+    ta.start()
+    tb.start()
+    time.sleep(0.85)                    # the send ended at ~0.7s; b was pooled at 0.45s
+    assert len(backend.sent) == 1 and "b" not in out    # no immediate send because of b's age
+    ta.join(10)
+    tb.join(10)                         # then b goes in round two after its own inactivity wait
+    assert len(backend.sent) == 2 and out["b"][0] and out["a"][0]
+    broker.leave()
+
+
+def test_accounts_arriving_spread_out_with_activity_do_not_split_the_step(tmp_path):
+    backend, out = Backend(), {}
+    broker = _broker(tmp_path, backend, max_wait_s=0.5, slots=4)
+    threads = [threading.Thread(target=_member, args=(broker, [_req("r%d" % i)], out, i), kwargs={"delay": 0.3 * i})
+               for i in range(4)]       # each ~0.3s after the last, total age 0.9s > max_wait_s
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(20)
+    assert len(backend.sent) == 1 and len(backend.sent[0]) == 4 and all(out[i][0] for i in range(4))
+
+
+def test_a_truly_stuck_account_triggers_a_send_after_max_wait_of_inactivity(tmp_path):
+    backend, out = Backend(), {}
+    broker = _broker(tmp_path, backend, max_wait_s=0.4)
+    broker.join()
+    t = threading.Thread(target=_member, args=(broker, [_req("x")], out, "x"))
+    t0 = time.time()
+    t.start()
+    t.join(10)
+    assert not t.is_alive() and len(backend.sent) == 1 and time.time() - t0 >= 0.35
+    broker.leave()
+
+
+def test_recover_cancels_salvages_and_charges_the_finished_answers_once(tmp_path):
+    store = gb.BatchStore(tmp_path / "_batches")
+    done, other = gb.request_key(*_req("done")), gb.request_key(*_req("other"))
+    store.save_job({"job": "old", "keys": [done, other], "requests": 2, "finished": "", "state": "running"})
+    backend = Backend("running", partial={done})
+    backend.jobs["old"] = {done, other}
+    broker = gb.BatchBroker(backend, store, slots=1, poll_s=0.01, settle_s=0.05, cancel_grace_s=0.05)
+    broker.recover()
+    assert backend.cancelled == ["old"] and store.jobs[0]["finished"] and store.jobs[0]["answered"] == 1
+    assert done in store.answers and other not in store.answers and not broker.disabled
+    broker.join()
+    try:
+        first = broker.ask([_req("done")])[0]
+        second = broker.ask([_req("done")])[0]
+    finally:
+        broker.leave()
+    assert not first.get("paid") and second["paid"] and backend.sent == []
+
+
+def test_a_refused_cancel_raises_and_is_handled(tmp_path):
+    http_calls = []
+    class R:
+        def raise_for_status(self):
+            raise _HttpError(403)
+    http = SimpleNamespace(post=lambda *a, **_k: http_calls.append(a) or R())
+    vb = gb.VertexBatchBackend("p", "us-central1", "b", session=http)
+    try:
+        vb.cancel("projects/p/locations/us-central1/batchPredictionJobs/1")
+        raise AssertionError("expected an error")
+    except _HttpError:
+        pass
+    # recover(): the job is left for close() to retry.
+    store = gb.BatchStore(tmp_path / "_batches")
+    store.save_job({"job": "old", "keys": ["k"], "finished": "", "state": "running"})
+    backend = Backend("running", refuse_cancel=True)
+    broker = gb.BatchBroker(backend, store, slots=1, poll_s=0.01, cancel_grace_s=30)
+    t0 = time.time()
+    broker.recover()
+    assert not store.jobs[0]["finished"] and time.time() - t0 < 5
+    # _wait: a refused cancel does not wait the grace; the requests fall back right away.
+    out = {}
+    broker2 = _broker(tmp_path / "w", Backend("running", refuse_cancel=True), timeout_s=0.1, cancel_grace_s=30)
+    t0 = time.time()
+    _member(broker2, [_req("a")], out, "x")
+    assert out["x"][0] is None and time.time() - t0 < 5
+
+
+def test_disabled_releases_pooled_requests_at_once(tmp_path):
+    backend, out = Backend(), {}
+    broker = _broker(tmp_path, backend, max_wait_s=60)
+    broker.join()                       # a stuck account keeps the batch from going
+    t = threading.Thread(target=_member, args=(broker, [_req("x")], out, "x"))
+    t.start()
+    time.sleep(0.3)
+    assert t.is_alive()
+    with broker.cv:
+        broker.disabled = True
+        broker.cv.notify_all()
+    t.join(5)
+    assert not t.is_alive() and out["x"] == [None] and backend.sent == []
+    broker.leave()
+
+
+def test_two_models_are_submitted_before_either_is_waited_for(tmp_path):
+    order = []
+    class Spy(Backend):
+        def submit(self, batch):
+            order.append("submit")
+            return super().submit(batch)
+        def poll(self, job):
+            order.append("poll")
+            return super().poll(job)
+    out = {}
+    broker = _broker(tmp_path, Spy())
+    _member(broker, [("google/gemini-2.5-flash", "s", "a"), ("google/gemini-2.5-pro", "s", "b")], out, "x")
+    assert order[:2] == ["submit", "submit"] and all(out["x"])

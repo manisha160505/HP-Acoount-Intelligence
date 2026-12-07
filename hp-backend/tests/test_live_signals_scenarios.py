@@ -2435,3 +2435,150 @@ def test_a_model_error_does_not_pay_for_the_next_copy(offline):
     exa = _PagesExa({a["url"]: page, b["url"]: page})
     kept, _dropped = _run([a, b], exa, {a["url"]: {"keep": False, "reason": "not_checked (model error)"}})
     assert kept == [] and exa.reads == [a["url"]]
+
+
+# --- review of #119 (round 4): fallback window, copy cap, retried backups --------------------
+
+def _fetch_with_fallback(tmp_path, monkeypatch, rows, items=None):
+    """fetch_account on a history of `rows`; returns the fallback calls (start, groups) and what was checked."""
+    args = _history(tmp_path, rows, report={"run_date": _days_ago(30)})
+    args.__dict__.update(cap_usd=100, resolve_limit=0, max_results=5, skip_fallback=False, skip_link_check=True)
+    seen = {"calls": []}
+
+    class _Meter(fetch.Meter):
+        def persist(self, *_a, **_kw):
+            return None
+
+    monkeypatch.setattr(fetch, "Meter", _Meter)
+    monkeypatch.setattr(fetch, "Exa", lambda *_a, **_kw: SimpleNamespace(meter=fetch.Meter(), resolves_left=None))
+    monkeypatch.setattr(fetch, "Gemini", lambda *_a, **_kw: SimpleNamespace())
+    monkeypatch.setattr(fetch, "local_names", lambda *_a: {"english": "ANZ", "local": []})
+    monkeypatch.setattr(fetch, "collect", lambda *_a, **_kw: [])
+    monkeypatch.setattr(fetch, "triage", lambda _g, _a, cands, _d: cands)
+
+    def fake_fallback(_g, _e, _a, _n, groups, start, _m):
+        seen["calls"].append((start, list(groups)))
+        if items is not None:
+            return [dict(c) for c in items]
+        return [{"url": "https://a.com/3", "title": "New thing", "published": _days_ago(100)},
+                {"url": "https://c.com/%d" % len(seen["calls"]), "title": "ANZ new thing %d" % len(seen["calls"]),
+                 "published": _days_ago(100)}]
+
+    def fake_check(_g, _e, _a, cands, _s, _d, **_kw):
+        seen.setdefault("checked", []).extend(c["url"] for c in cands)
+        seen.setdefault("checked_titles", []).extend(c["title"] for c in cands)
+        return []
+
+    monkeypatch.setattr(fetch, "fallback", fake_fallback)
+    monkeypatch.setattr(fetch, "check_and_validate", fake_check)
+    monkeypatch.setattr(fetch, "final_checks", lambda _g, _e, _a, kept, _d, **_kw: kept)
+    monkeypatch.setattr(fetch, "split_other_accounts", lambda _a, kept, _d: (kept, []))
+    monkeypatch.setattr(fetch, "keep_group_news_that_covers", lambda _a, kept, _d, _n: kept)
+    monkeypatch.setattr(fetch, "save_fetched", lambda *_a, **_kw: None)
+    state = fetch.fetch_account({**ACC, "account_slug": "ACC"}, args, tmp_path / "out", "key")
+    return seen, state
+
+
+def test_a_newly_empty_group_is_searched_from_the_year_start_and_the_rest_from_the_short_window(tmp_path, monkeypatch):
+    expired = {**VALID, "event_url": "https://a.com/9", "event_headline": "ANZ new branch",
+               "event_date": _days_ago(fetch.WINDOW_DAYS + 5), "signal_categories": "retail_expansion"}
+    recent = {**VALID, "event_url": "https://a.com/3"}          # carried: the AI group is covered
+    seen, state = _fetch_with_fallback(tmp_path, monkeypatch, [expired, recent])
+    g = fetch.TOPIC_TO_GROUP
+    assert state["search_since"] > SINCE
+    assert seen["calls"] == [(SINCE, [g["retail_expansion"]]),
+                             (state["search_since"], [x for x in fetch.TOPIC_GROUPS
+                                                      if x not in (g["retail_expansion"], g["ai_genai_ml_initiatives"])])]
+    assert seen["checked"] == ["https://c.com/1", "https://c.com/2"]      # a.com/3 is in the history: not paid for again
+
+
+def test_a_never_covered_empty_group_keeps_the_short_window(tmp_path, monkeypatch):
+    seen, state = _fetch_with_fallback(tmp_path, monkeypatch, [{**VALID, "event_url": "https://a.com/3"}])
+    covered = fetch.TOPIC_TO_GROUP["ai_genai_ml_initiatives"]
+    assert seen["calls"] == [(state["search_since"], [g for g in fetch.TOPIC_GROUPS if g != covered])]
+    assert state["search_since"] > SINCE
+
+
+def _many(n):
+    return [_gn(str(i), HUB, "outlet%d.com" % i) for i in range(n)]
+
+
+def _run_many(monkeypatch, n, verdict):
+    cands = _many(n)
+    monkeypatch.setattr(fetch, "same_story_groups", lambda pend: ([pend[0]], {id(pend[0]): pend[1:]}))
+    exa = _PagesExa({c["url"]: {"title": HUB, "text": HUB_TEXT} for c in cands})
+    kept, dropped = _run(cands, exa, {c["url"]: verdict for c in cands})
+    return kept, dropped, exa
+
+
+def test_a_story_with_many_copies_is_tried_on_at_most_three(offline, monkeypatch):
+    kept, dropped, exa = _run_many(monkeypatch, 20, {"keep": False, "reason": "unsupported"})
+    assert kept == [] and len(exa.reads) == fetch.MAX_COPIES_PER_STORY == 3
+    assert sum(1 for d in dropped if d["reason"].startswith("same_story_as")) == 17
+    assert any("copy limit reached" in d["reason"] for d in dropped)
+
+
+@pytest.mark.parametrize("reason", ["old_article", "no_date", "rejected", "", "Not Relevant (x)",
+                                    "not-relevant", " NOT_RELEVANT "])
+def test_these_rejections_stop_the_story_at_the_first_copy(offline, monkeypatch, reason):
+    kept, _dropped, exa = _run_many(monkeypatch, 5, {"keep": False, "reason": reason})
+    assert kept == [] and len(exa.reads) == 1
+
+
+def test_reason_code_is_normalised():
+    assert fetch.reason_code("Not Relevant (x)") == "not_relevant"
+    assert fetch.reason_code(" Wrong-Company ") == "wrong_company"
+    assert fetch.reason_code("") == ""
+
+
+def test_retried_backups_stay_one_story_and_skip_the_pre_check(offline, monkeypatch):
+    a, b, page = _copies()
+    c = _gn("c", HUB, "rnz.co.nz")
+    exa = _PagesExa({x["url"]: page for x in (b, c)})
+    calls = []
+    monkeypatch.setattr(fetch, "same_story_groups", lambda *_a: calls.append("group") or ([], {}))
+    gem = _FullCheckGemini(verdicts={x["url"]: {"event_date": "2026-11-20"} for x in (b, c)})
+    seen = []
+    real = gem.json
+    gem.json = lambda system, user: seen.append(fetch.PRECHECK_NOTE[:40] in system) or real(system, user)
+    got = fetch.retry_backups(gem, exa, ACC, [{"url": a["url"], "_backups": [b, c]}], CUTOFF, [])
+    assert [k["url"] for k in got] == [b["url"]] and not calls and not any(seen)
+    assert exa.reads == [b["url"]]          # one story: the second copy is a backup, not a second row
+
+
+def test_a_month_only_copy_without_a_publication_day_tries_the_next_copy(offline):
+    a, b, page = _copies()
+    a["published"] = ""          # this copy gives no day at all, the other outlet's does
+    exa = _PagesExa({a["url"]: page, b["url"]: page})
+    month = {"date_precision": "month", "stated_month": "2026-11", "date_stated": "November 2026",
+             "publication_date": ""}
+    _kept, dropped = _run([a, b], exa, {a["url"]: month})
+    assert exa.reads == [a["url"], b["url"]]
+    assert any(d["url"] == a["url"] and d["reason"].startswith("no_publication_day") for d in dropped)
+
+
+def test_old_event_with_a_colon_stops_the_story(offline, monkeypatch):
+    kept, _dropped, exa = _run_many(monkeypatch, 5, {"keep": False, "reason": "old_event: happened 2019"})
+    assert kept == [] and len(exa.reads) == 1
+    assert fetch.reason_code("old_event: happened 2019") == "old_event"
+    assert fetch.reason_code("Old event 2019") == "old_event"
+
+
+def test_log_reasons_at_the_copy_cap(offline, monkeypatch):
+    _kept, dropped, _exa = _run_many(monkeypatch, 6, {"keep": False, "reason": "unsupported"})
+    rest = [d["reason"] for d in dropped if d["reason"].startswith("same_story_as")]
+    assert len(rest) == 3 and all(r.endswith("not tried, copy limit reached") for r in rest)
+    _kept, dropped, _exa = _run_many(monkeypatch, 6, {"keep": False, "reason": "not_relevant"})
+    rest = [d["reason"] for d in dropped if d["reason"].startswith("same_story_as")]
+    assert len(rest) == 5 and all(r.endswith("rejected: not_relevant") for r in rest)
+
+
+def test_fallback_items_without_a_link_are_all_checked(tmp_path, monkeypatch):
+    # Final review of the fixes: the fallback dedupe keyed on the link, so
+    # every item without a grounded link after the first was lost.
+    items = [{"url": "", "title": "ANZ opens a new hub", "published": _days_ago(10)},
+             {"url": "", "title": "ANZ names a new CFO", "published": _days_ago(12)},
+             {"url": "", "title": "ANZ opens a new hub", "published": _days_ago(10)},
+             {"url": "https://c.com/1", "title": "ANZ signs a deal", "published": _days_ago(11)}]
+    seen, _state = _fetch_with_fallback(tmp_path, monkeypatch, [{**VALID, "event_url": "https://a.com/3"}], items)
+    assert sorted(seen["checked_titles"]) == ["ANZ names a new CFO", "ANZ opens a new hub", "ANZ signs a deal"]

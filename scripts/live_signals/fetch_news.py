@@ -1942,7 +1942,7 @@ def validate(gem: Gemini, acc: dict, cands: list[dict], cutoff: str, dropped: li
             date_note = "the article gives only %s (%s); shown at the day it was reported" % (
                 precision, clean(v.get("date_stated")) or stated or "no exact day")
             if not publication_date:
-                dropped.append({**c, "stage": stage, "reason": "no_date (only a month, no publication day)"})
+                dropped.append({**c, "stage": stage, "reason": "no_publication_day (only a month, no publication day)"})
                 continue
             event_date = publication_date
         else:
@@ -2107,13 +2107,31 @@ def same_story_groups(items: list[dict]) -> tuple[list[dict], dict[int, list[dic
 
 # A rejection that is about the story itself, so another outlet's copy of it
 # would be rejected too. Anything else (no text, no evidence or date in this
-# copy, a consent page) is about the copy, and the next copy is tried.
+# copy, a consent page) is about the copy, and the next copy is tried. The bare
+# model "no_date" (no event date anywhere) is about the story; the month-only
+# case is "no_publication_day": it is about this copy, another outlet's copy may
+# carry a day.
 STORY_REJECTIONS = ("not_relevant", "wrong_company", "parent_not_subsidiary", "old_event", "no_topic_fits",
-                    "duplicate", "social_post")
+                    "duplicate", "social_post", "old_article", "no_date", "rejected")
+
+# Copies of one story tried in total: wire copies share their text and fail the
+# same way, so a long run of them is not looked up one by one.
+MAX_COPIES_PER_STORY = 3
+
+
+def reason_code(reason: str) -> str:
+    """The model's reason as a bare code: lower case, spaces and hyphens as
+    underscores, only the leading word (not the part in brackets or after a
+    colon: "old_event: happened 2019" is old_event)."""
+    code = re.split(r"[(:]", (reason or "").lower(), maxsplit=1)[0].strip()
+    code = re.sub(r"[\s-]+", "_", code)
+    m = re.match(r"[a-z_]+", code)
+    return m.group(0).strip("_") if m else ""
 
 
 def check_and_validate(gem: Gemini, exa: Exa, acc: dict, cands: list[dict], since: str,
-                       dropped: list[dict], batched: bool = False) -> list[dict]:
+                       dropped: list[dict], batched: bool = False,
+                       stories_in: list[list[dict]] | None = None) -> list[dict]:
     """Candidates without article text are pre-checked on what is known, and
     only the survivors are looked up (an Exa call each) before the full check.
 
@@ -2124,13 +2142,19 @@ def check_and_validate(gem: Gemini, exa: Exa, acc: dict, cands: list[dict], sinc
     checked, so a story whose main copy failed was lost). When a copy passes,
     the others are logged as the same story; their links are not added as
     supporting links, because they were not checked (second review)."""
-    ready = [c for c in cands if not needs_text(c)]
-    pending = validate(gem, acc, [c for c in cands if needs_text(c)], since, dropped, precheck=True)
-    # Near the cost cap the local-language results are the ones left unread,
-    # not the checking of what was found (review, cost section).
-    pending.sort(key=lambda c: c["found_by"] == "google_news_rss_local")
-    leaders, riders = same_story_groups(pending)
-    stories = [[lead] + riders.get(id(lead), []) for lead in leaders]
+    if stories_in is not None:
+        # Backups of a failed story: already pre-checked and already one
+        # story, so neither the pre-check nor the grouping is run again.
+        ready = []
+        stories = [list(s) for s in stories_in if s]
+    else:
+        ready = [c for c in cands if not needs_text(c)]
+        pending = validate(gem, acc, [c for c in cands if needs_text(c)], since, dropped, precheck=True)
+        # Near the cost cap the local-language results are the ones left unread,
+        # not the checking of what was found (review, cost section).
+        pending.sort(key=lambda c: c["found_by"] == "google_news_rss_local")
+        leaders, riders = same_story_groups(pending)
+        stories = [[lead] + riders.get(id(lead), []) for lead in leaders]
     # An optional limit on look-ups per account (off by default); the rest are
     # logged, local-language ones first to go.
     left = getattr(exa, "resolves_left", None)
@@ -2164,11 +2188,13 @@ def check_and_validate(gem: Gemini, exa: Exa, acc: dict, cands: list[dict], sinc
                                 if exa.meter.capped else "no_article_text (article not found)"})
             else:
                 dropped.append({**c, "stage": "resolve", "reason": "no_article_text (no link)"})
-            if i + 1 < len(story) and not exa.meter.capped:
+            if i + 1 < min(len(story), MAX_COPIES_PER_STORY) and not exa.meter.capped:
                 again.append((story, i + 1))
             else:
+                # Copies left over here were never tried: only the cap stops a
+                # run of unreadable copies.
                 log_copies(story, i, "skipped_cap (article not read)" if exa.meter.capped
-                           else "same_story_as (%s), no copy could be read" % (c.get("title") or "")[:60])
+                           else "same_story_as (%s), not tried, copy limit reached" % (c.get("title") or "")[:60])
         start = len(dropped)
         passed = validate(gem, acc, [c for _s, _i, c in readable], since, dropped,
                           batched=batched and first) if readable else []
@@ -2180,16 +2206,18 @@ def check_and_validate(gem: Gemini, exa: Exa, acc: dict, cands: list[dict], sinc
             if row is not None:
                 # Kept until the page check: if this copy fails it, these are
                 # tried next (retry_backups).
-                row["_backups"] = story[i + 1:]
+                row["_backups"] = story[i + 1:MAX_COPIES_PER_STORY]
                 log_copies(story, i, "same_story_as (%s)" % (c.get("title") or "")[:80])
                 continue
             reason = why.get(norm_url(c["url"]), "")
             # The next copy is tried only for a failure about this copy: a
             # model error or the cost cap would fail it the same way.
-            if reason.split(" (")[0] in STORY_REJECTIONS or reason.startswith(("not_checked", "skipped_cap")) \
-                    or i + 1 >= len(story):
-                log_copies(story, i, "same_story_as (%s), rejected: %s" % ((c.get("title") or "")[:60],
-                                                                           reason.split(" (")[0]))
+            code = reason_code(reason)
+            if code in STORY_REJECTIONS or code.startswith(("not_checked", "skipped_cap")):
+                log_copies(story, i, "same_story_as (%s), rejected: %s" % (
+                    (c.get("title") or "")[:60], code or "no reason"))
+            elif i + 1 >= min(len(story), MAX_COPIES_PER_STORY):
+                log_copies(story, i, "same_story_as (%s), not tried, copy limit reached" % (c.get("title") or "")[:60])
             else:
                 again.append((story, i + 1))
         kept.extend(passed)
@@ -2482,14 +2510,15 @@ def retry_backups(gem: "Gemini", exa: "Exa", acc: dict, failed: list[dict], sinc
     """The other copies of stories whose kept copy failed on something about
     that copy: looked up and validated like any candidate (the caller runs the
     later checks). Their earlier "same story" entries are taken back."""
-    backups = [c for k in failed for c in k.get("_backups") or []]
+    stories = [list(k.get("_backups") or []) for k in failed]
+    backups = [c for st in stories for c in st]
     if not backups:
         return []
     tried = {norm_url(c.get("url") or "") for c in backups}
     dropped[:] = [d for d in dropped if not (d.get("stage") == "resolve"
                                              and str(d.get("reason", "")).startswith("same_story_as")
                                              and norm_url(d.get("url") or "") in tried)]
-    return check_and_validate(gem, exa, acc, backups, since, dropped)
+    return check_and_validate(gem, exa, acc, backups, since, dropped, stories_in=stories)
 
 
 def check_link(url: str) -> str:
@@ -3253,12 +3282,33 @@ def _fetch_account(acc: dict, args, out_root: Path, exa_key: str) -> dict:
 
     # A topic group with news already carried from history is covered: the
     # paid fallback search is only for groups with nothing in the 12 months
-    # (second review: with the short window most groups looked empty).
+    # (second review: with the short window most groups looked empty). Results
+    # already in the history are filtered out below.
     covered = {TOPIC_TO_GROUP[k["topic"]] for k in kept} | carried_topic_groups(args, acc["account_slug"], since)
     empty_groups = [g for g in TOPIC_GROUPS if g not in covered]
     fallback_found = 0
     if empty_groups and not args.skip_fallback:
-        extra = fallback(gem, exa, acc, names, empty_groups, search_since, args.max_results)
+        # Only a group that had history rows whose rows have all expired is
+        # searched from the start of the year (its news may be older than the
+        # short window); every other empty group keeps the short window, so
+        # rejected items are not looked up again every month. At most two calls.
+        expired = expired_topic_groups(args, acc["account_slug"]) - covered
+        buckets = [(since, [g for g in empty_groups if g in expired]),
+                   (search_since, [g for g in empty_groups if g not in expired])]
+        if search_since == since:
+            buckets = [(since, empty_groups)]
+        extra, seen = [], set()
+        for start, groups in buckets:
+            if not groups:
+                continue
+            for c in fallback(gem, exa, acc, names, groups, start, args.max_results):
+                # An item without a grounded link is looked up by its headline,
+                # so it is told apart by the headline (final review: keyed on
+                # the empty link, all but one were lost).
+                key = norm_url(c["url"]) or "t:" + norm_title(c.get("title") or "")
+                if key not in seen:
+                    seen.add(key)
+                    extra.append(c)
         known = {norm_url(k["url"]) for k in kept} | {norm_title(k["title"]) for k in kept}
         extra = [c for c in extra if not is_social(c["url"])
                  and norm_url(c["url"]) not in known and norm_title(c["title"]) not in known
@@ -3681,6 +3731,16 @@ def carried_topic_groups(args, slug: str, since: str) -> set:
     return {TOPIC_TO_GROUP[t] for t in topics if t in TOPIC_TO_GROUP}
 
 
+def expired_topic_groups(args, slug: str) -> set:
+    """The topic groups of ALL history rows, whatever their age: a group here
+    that carried_topic_groups does not have had news that has expired."""
+    history, _from = history_file(args, slug)
+    if history is None:
+        return set()
+    topics = {from_previous(r)["topic"] for r in read_previous(history, "")}
+    return {TOPIC_TO_GROUP[t] for t in topics if t in TOPIC_TO_GROUP}
+
+
 def search_window(args, slug: str, since: str) -> tuple[set, set, str, str]:
     """(known links, known headlines, first day to search, why).
 
@@ -3963,8 +4023,13 @@ def make_batch_broker(args, out_root: Path):
         return None
     store = gemini_batch.BatchStore(out_root / "_batches")
     broker = gemini_batch.BatchBroker(backend, store, slots=max(1, args.workers),
-                                      timeout_s=args.batch_timeout_hours * 3600, poll_s=args.batch_poll_seconds)
-    broker.recover()
+                                      timeout_s=args.batch_timeout_hours * 3600, poll_s=args.batch_poll_seconds,
+                                      max_wait_s=getattr(args, "batch_max_wait_minutes", 10) * 60)
+    try:
+        broker.recover()
+    except Exception as exc:  # noqa: BLE001 - the month must still run
+        print("WARNING: batch recovery failed (%s); using normal calls" % exc, flush=True)
+        broker.disabled = True
     return broker
 
 
@@ -4007,6 +4072,9 @@ def main() -> None:
     ap.add_argument("--batch-timeout-hours", type=float,
                     default=float(env_setting("LIVE_SIGNALS_BATCH_TIMEOUT_HOURS") or 6),
                     help="a batch not done after this long is cancelled and sent as normal calls")
+    ap.add_argument("--batch-max-wait-minutes", type=float,
+                    default=float(env_setting("LIVE_SIGNALS_BATCH_MAX_WAIT_MINUTES") or 10),
+                    help="a batch goes without the accounts still working once no account has done anything for this long")
     ap.add_argument("--batch-poll-seconds", type=float, default=30.0)
     ap.add_argument("--full-year", action="store_true",
                     help="search the whole 12 months even when the account has history")
