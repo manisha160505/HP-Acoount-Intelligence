@@ -31,6 +31,10 @@ docker info >/dev/null 2>&1 || { echo "$RUN_AS cannot run docker"; exit 1; }
 [[ "$(stat -c %a "$ENV_FILE")" == 600 ]] || { echo "$ENV_FILE holds passwords: chmod 600 it"; exit 1; }
 grep -q '^EXA_API_KEY=.' "$REPO/.env" || { echo "EXA_API_KEY is missing from $REPO/.env"; exit 1; }
 chmod +x "$REPO/deploy/live-signals-monthly.sh" "$REPO/deploy/live-signals-alert.sh"
+# Gemini batch mode (LIVE_SIGNALS_BATCH in the env file) waits up to 24 hours
+# for each of its two batch rounds, so the run may take up to about 2.5 days.
+BATCH_MODE="$(grep -E '^LIVE_SIGNALS_BATCH=' "$ENV_FILE" | tail -1 | cut -d= -f2- | tr -d "\"' " | tr '[:upper:]' '[:lower:]')"
+case "$BATCH_MODE" in ""|off|none) RUN_LIMIT=12h ;; *) RUN_LIMIT=60h ;; esac
 command -v curl >/dev/null || { echo "curl is needed for the failure alert"; exit 1; }
 
 sudo tee /etc/systemd/system/hp-live-signals.service >/dev/null <<EOF
@@ -48,8 +52,9 @@ Environment=HOME=$HOME
 # Run files hold client news and backups: readable by the deploy user only.
 UMask=0077
 ExecStart=$REPO/deploy/live-signals-monthly.sh
-# 220 accounts, five at a time, then the dashboard refresh.
-TimeoutStartSec=12h
+# 220 accounts, five at a time, then the dashboard refresh (12h; 60h with
+# Gemini batch mode, whose two batch rounds may each take up to 24 hours).
+TimeoutStartSec=$RUN_LIMIT
 # On a timeout systemd stops the script, but a container it started would keep
 # running with the lock released; remove every container of this job.
 # Only this run's containers (labelled with its invocation id), never a

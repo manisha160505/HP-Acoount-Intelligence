@@ -183,6 +183,53 @@ calls the cap skipped. The old-news confirmation through Google Search adds
 about USD 0.2 per account. The v4 sample averaged USD 1.41 per account (about
 USD 310 a month for 220 accounts) before the dashboard refresh.
 
+## Gemini batch mode (optional, half price)
+
+Off by default. When on, the main round of the two largest Gemini steps goes
+to Google as batch jobs, billed at half the list price: the full validation,
+and the headline check with the old-event screen. Everything else (first
+filter, pre-check, evidence, merging, Google Search) stays as normal calls.
+
+- **How a run works:** every account runs on its own up to a batch step, hands
+  its requests over and waits. When every unfinished account is waiting, one
+  batch job carries all their requests (one for validation, one for the
+  headline check). `--workers` accounts work at a time; waiting ones don't count.
+- **Same checks:** same prompts, model, settings and row codes; only the way the
+  requests are sent changes.
+- **Retries are normal calls:** an answer the batch didn't give, mixed up or that
+  isn't JSON is asked again the usual way, without another batch round.
+- **Fallback:** a batch that fails, or isn't done after 24 hours
+  (`LIVE_SIGNALS_BATCH_TIMEOUT_HOURS`), is cancelled and its requests are
+  answered by normal calls, so the month still finishes.
+- **Resume:** every answer is saved in `<run>/_batches/answers.jsonl` and every
+  job in `_batches/jobs.json`, so a restarted run doesn't resend what was
+  answered, and picks up a job still running instead of sending it again.
+- **Report:** each account's `gemini_batch_calls`, `gemini_batch_usd` (at half
+  price) and `batch_wait_minutes`; `batch_report.json` lists each batch's
+  requests, answers, fallbacks and minutes.
+- **Run time:** a batch usually takes minutes to a few hours, so the run takes
+  longer. With batch mode set in the env file, `install-live-signals-timer.sh`
+  allows the service 60 hours instead of 12 (re-run it after switching).
+
+Setup, in `~/.hp-live-signals.env` (then re-run `deploy/install-live-signals-timer.sh`):
+
+| Setting | Value |
+|---|---|
+| `LIVE_SIGNALS_BATCH` | `vertex` (`off` or unset = normal calls) |
+| `LIVE_SIGNALS_BATCH_BUCKET` | `hp-live-signals-batch-291820970173` (private, us-central1, files deleted after 30 days) |
+| `LIVE_SIGNALS_BATCH_LOCATION` | `us-central1` |
+| `LIVE_SIGNALS_BATCH_PROJECT` | the project the batch jobs run in, if not the backend's `VERTEX_PROJECT` |
+
+Batch jobs run on the same model as the normal calls (gemini-2.5-flash). Each
+run writes to `runs/<run>/batch-<n>-<time>/` in the bucket. They sign in as the
+VM's service account (`hp-live-signals-batch@...`: Vertex AI User on the
+project, Storage Object Admin on the bucket) through Application Default
+Credentials, also inside the containers; no key file. The normal calls keep
+the express-mode key and the region rotation. The express key alone can't run
+batch jobs: Vertex batch reads its requests from Cloud Storage. The backend
+image needs `google-auth` (in requirements.txt). If the setup is missing, the
+run prints a warning and uses normal calls.
+
 ## Exit codes
 
 `0` everything loaded and refreshed; `2` some accounts or the refresh failed

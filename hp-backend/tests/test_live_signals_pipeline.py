@@ -361,3 +361,49 @@ def test_a_second_month_searches_only_since_the_last_run_and_skips_known_links(t
     assert topic_searches and set(topic_searches) <= {recent, year_ago} and recent in topic_searches
     assert reports["ANZ_GROUP"]["search_from"] == recent
     assert reports["ANZ_GROUP"]["skipped_already_in_history"] > 0   # last month's links are not paid for again
+
+
+# --- Gemini batch mode: same rows, one batch per step for the whole run -----------------
+
+_REAL_GEMINI = fetch.Gemini      # before any test swaps it for FakeGemini
+
+
+class _BatchService:
+    """A stand-in for Google's batch service that answers like FakeGemini."""
+
+    def __init__(self):
+        self.sent = []
+
+    def submit(self, batch):
+        self.sent.append(len(batch))
+        return "job%d" % len(self.sent)
+
+    def poll(self, _job):
+        return "succeeded"
+
+    def results(self, _job, batch):
+        gem = FakeGemini(fetch.Meter())
+        return {k: {"text": json.dumps(gem.json(r["system"], r["user"])), "tokens_in": 100, "tokens_out": 10}
+                for k, r in batch.items()}
+
+    def cancel(self, _job):
+        pass
+
+
+def test_batch_mode_gives_the_same_rows_with_one_batch_per_step(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    _r, normal = _run_month(tmp_path, monkeypatch, tmp_path / "normal", PARENT, CHILD)
+    service = _BatchService()
+    monkeypatch.setattr(fetch, "make_batch_broker", lambda _args, out_root: fetch.gemini_batch.BatchBroker(
+        service, fetch.gemini_batch.BatchStore(out_root / "_batches"), slots=2, poll_s=0.01, settle_s=0.05))
+    for name in ("json_many", "_json_plain"):
+        monkeypatch.setattr(FakeGemini, name, getattr(_REAL_GEMINI, name), raising=False)
+    monkeypatch.setattr(FakeGemini, "settings", SimpleNamespace(chat_model="google/gemini-2.5-flash"), raising=False)
+    reports, batched = _run_month(tmp_path, monkeypatch, tmp_path / "batch", PARENT, CHILD)
+    for slug in ("ANZ_GROUP", "ANZ_NZ"):
+        assert sorted((r["event_url"], r["event_headline"]) for r in batched(slug)) == \
+            sorted((r["event_url"], r["event_headline"]) for r in normal(slug)), slug
+        assert reports[slug]["gemini_batch_calls"] > 0 and reports[slug]["gemini_batch_usd"] > 0
+    # Both accounts' validation in one batch, both headline checks in another.
+    assert len(service.sent) == 2, service.sent
+    assert json.loads((tmp_path / "batch" / "batch_report.json").read_text(encoding="utf-8"))[0]["state"] == "succeeded"

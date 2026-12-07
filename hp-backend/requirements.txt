@@ -13,6 +13,8 @@ pandas>=2.2.0
 # scripts/load_sna_users.py reads the client's user sheet and writes the credentials workbook.
 openpyxl>=3.1.0
 openai>=1.99.0
+# Live Signals Gemini batch mode: Vertex batch jobs signed in as the VM's service account
+google-auth>=2.20,<3
 
 # The link checker (services/links/checker.py, scripts/check_links.py) calls
 # httpx directly. It was only installed transitively (openai, fastapi's test
