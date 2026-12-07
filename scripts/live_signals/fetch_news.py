@@ -3953,8 +3953,13 @@ def make_batch_broker(args, out_root: Path):
         return None
     store = gemini_batch.BatchStore(out_root / "_batches")
     broker = gemini_batch.BatchBroker(backend, store, slots=max(1, args.workers),
-                                      timeout_s=args.batch_timeout_hours * 3600, poll_s=args.batch_poll_seconds)
-    broker.recover()
+                                      timeout_s=args.batch_timeout_hours * 3600, poll_s=args.batch_poll_seconds,
+                                      max_wait_s=getattr(args, "batch_max_wait_minutes", 10) * 60)
+    try:
+        broker.recover()
+    except Exception as exc:  # noqa: BLE001 - the month must still run
+        print("WARNING: batch recovery failed (%s); using normal calls" % exc, flush=True)
+        broker.disabled = True
     return broker
 
 
@@ -3997,6 +4002,9 @@ def main() -> None:
     ap.add_argument("--batch-timeout-hours", type=float,
                     default=float(env_setting("LIVE_SIGNALS_BATCH_TIMEOUT_HOURS") or 6),
                     help="a batch not done after this long is cancelled and sent as normal calls")
+    ap.add_argument("--batch-max-wait-minutes", type=float,
+                    default=float(env_setting("LIVE_SIGNALS_BATCH_MAX_WAIT_MINUTES") or 10),
+                    help="a batch goes without the accounts still working once no account has done anything for this long")
     ap.add_argument("--batch-poll-seconds", type=float, default=30.0)
     ap.add_argument("--full-year", action="store_true",
                     help="search the whole 12 months even when the account has history")

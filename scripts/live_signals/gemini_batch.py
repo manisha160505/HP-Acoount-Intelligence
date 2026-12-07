@@ -9,11 +9,16 @@ call uses; only the way they are sent changes.
 
 - Retries (mixed-up or failed answers) are normal calls: an answer the batch
   did not give comes back as None and the caller asks again the usual way.
-- A batch that fails, or runs past its time limit, is cancelled and its
-  requests are answered by normal calls, so the month still finishes.
+- A batch that fails, or runs past its time limit, is cancelled; answers it
+  had finished are used when Vertex writes them, and the rest are answered by
+  normal calls, so the month still finishes.
+- A batch also goes when requests are pooled and no account has done anything
+  for max_wait_s (inactivity, not age), so one stuck account does not stall
+  the others.
 - Every answer is saved under its request's fingerprint, and every job under
   the fingerprints it carries, so a restarted run never sends a request again
-  that was answered, and picks up a job still running instead of resending it.
+  that was answered. A job still running at a restart is cancelled (it would
+  keep billing); its requests go out again in a new job.
 
 Backend: Vertex AI batch prediction on the same model as the normal calls
 (gemini-2.5-flash). Its input and output go through a Cloud Storage bucket,
@@ -24,10 +29,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import threading
 import time
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 # Batch requests are billed at half the list price.
 BATCH_PRICE_SHARE = 0.5
@@ -44,6 +53,15 @@ CANCELLED_UNUSED = "cancelled (not needed after a restart)"
 # How long polling may keep failing (network, 5xx, 429) before the batch is
 # given up: a short outage must not cost the whole run its batching.
 POLL_ERROR_WINDOW_S = 30 * 60
+# How long the run may show no activity (no account asking, leaving or finishing
+# work, no batch finishing) while requests are pooled before the batch goes
+# without the accounts that are stuck (those still working join the next round).
+# It is inactivity, not age: accounts reach a step spread over hours, and that
+# alone must not split a step into partial rounds.
+MAX_WAIT_S = 10 * 60
+# After a job is cancelled, how long to wait for Vertex to write the answers it
+# had finished before they are asked again as normal calls.
+CANCEL_GRACE_S = 5 * 60
 
 
 def _now() -> float:
@@ -112,8 +130,8 @@ class BatchStore:
         """An earlier batch of this run failed, timed out or could not be sent
         (a job cancelled because a restart did not need it does not count)."""
         with self.lock:
-            return any(j.get("finished") and j.get("state") not in ("succeeded", CANCELLED_UNUSED)
-                       for j in self.jobs)
+            return any(j.get("finished") and j.get("state") != CANCELLED_UNUSED
+                       and not str(j.get("state") or "").startswith("succeeded") for j in self.jobs)
 
 
 class BatchBroker:
@@ -130,9 +148,14 @@ class BatchBroker:
     by a normal call, and nothing is sent twice."""
 
     def __init__(self, backend, store: BatchStore, slots: int, timeout_s: float = 6 * 3600,
-                 poll_s: float = 30.0, settle_s: float = 2.0):
+                 poll_s: float = 30.0, settle_s: float = 2.0,
+                 max_wait_s: float = MAX_WAIT_S, cancel_grace_s: float = CANCEL_GRACE_S):
         self.backend, self.store = backend, store
         self.timeout_s, self.poll_s, self.settle_s = timeout_s, poll_s, settle_s
+        self.max_wait_s, self.cancel_grace_s = max_wait_s, cancel_grace_s
+        self.last_activity = _now()        # last ask / leave / finished work / finished send
+        self.inflight: set[str] = set()    # keys of the batch being sent or waited for
+        self.unpaid: set[str] = set()      # answers recover() harvested: charged on first delivery
         self.slots = threading.BoundedSemaphore(max(1, slots))
         self.cv = threading.Condition()
         self.members = 0          # accounts started and not finished
@@ -146,18 +169,28 @@ class BatchBroker:
         self.resumed_jobs: set[str] = set()
         self.delivered: set[str] = set()   # keys already handed to an account (charged once)
         self.current_job = ""               # the job being waited for, cancelled if something breaks
+        self.live_jobs: set[str] = set()    # jobs of the round sent and not yet finished
         self.disabled = store.failed_before()
 
     # --- membership ------------------------------------------------------------------
+    def _touch(self) -> None:
+        with self.cv:
+            self.last_activity = _now()
+
     def join(self) -> None:
         with self.cv:
             self.members += 1
+            self.last_activity = _now()
         self.slots.acquire()
+        # Getting a work slot is activity too: an account that waited hours
+        # for one must not look idle (final review of the fixes).
+        self._touch()
 
     def leave(self) -> None:
         self.slots.release()
         with self.cv:
             self.members -= 1
+            self.last_activity = _now()
             self.cv.notify_all()
 
     class _Working:
@@ -166,9 +199,11 @@ class BatchBroker:
 
         def __enter__(self):
             self.broker.slots.acquire()
+            self.broker._touch()
 
         def __exit__(self, *_exc):
             self.broker.slots.release()
+            self.broker._touch()
 
     def working(self):
         """A work slot for work outside an account's fetch (e.g. its merge)."""
@@ -198,26 +233,42 @@ class BatchBroker:
         "paid": True, so it is not charged again."""
         keys = self.keys_for(requests)
         out: dict[str, dict | None] = {}
-        for k in keys:
-            if k in self.store.answers:
-                out[k] = {**self.store.answers[k], "paid": True}
-        todo = {k: {"model": m, "system": s, "user": u} for k, (m, s, u) in zip(keys, requests)
-                if k not in out and k not in self.failed}
+        with self.cv:
+            for k in keys:
+                if k in self.store.answers:
+                    # An answer recover() harvested was never charged: the
+                    # first delivery is (at the batch price), later ones not.
+                    out[k] = dict(self.store.answers[k])
+                    if k not in self.unpaid:
+                        out[k]["paid"] = True
+                    self.unpaid.discard(k)
+        wanted = {k: {"model": m, "system": s, "user": u} for k, (m, s, u) in zip(keys, requests)
+                  if k not in out and k not in self.failed}
+        # Only what is not answered, pooled or in flight is sent (#120 review):
+        # a key another account (or an earlier ask) has in the pipeline is
+        # waited for, not sent again.
+        todo = wanted
         if todo and not self.disabled:
             self.slots.release()
             started = _now()
             try:
                 with self.cv:
-                    self.pending.update(todo)
+                    fresh = {k: v for k, v in todo.items()
+                             if k not in self.answers and k not in self.pending and k not in self.inflight}
+                    self.pending.update(fresh)
                     self.waiting += 1
-                    self.last_ask = _now()
+                    self.last_ask = self.last_activity = _now()
                     self.cv.notify_all()
                     try:
                         while any(k not in self.answers for k in todo):
+                            if self.disabled:
+                                self._release_locked(todo)
+                                if all(k in self.answers for k in todo):
+                                    break
                             if self._should_send():
                                 self._send_locked()
                                 continue
-                            self.cv.wait(timeout=1.0)
+                            self.cv.wait(timeout=min(1.0, max(0.02, self.max_wait_s / 4)))
                         for k in todo:
                             got = self.answers.get(k)
                             # Another account's identical request in the same
@@ -229,42 +280,66 @@ class BatchBroker:
                         self.cv.notify_all()
             finally:
                 self.slots.acquire()
+                self._touch()
             waited = _now() - started
             for k in todo:
                 if out.get(k) is not None:
                     out[k] = {**out[k], "waited_s": waited}
         return [out.get(k) for k in keys]
 
+    def _release_locked(self, todo: dict[str, dict]) -> None:
+        """Batching is off: this account's pooled requests are not sent, they
+        come back as None at once (normal calls). What is already in flight is
+        still waited for."""
+        for k in todo:
+            if k not in self.answers and k not in self.inflight:
+                self.pending.pop(k, None)
+                self.failed.add(k)
+                self.answers[k] = None
+        self.cv.notify_all()
+
     def _should_send(self) -> bool:
-        return (not self.sending and bool(self.pending) and self.waiting >= self.members
-                and _now() - self.last_ask >= self.settle_s)
+        """Everyone still working is waiting (after a short settle), or nothing
+        has happened for max_wait_s: an account is stuck and must not stall the
+        others (#120 review). Inactivity, not age: a request pooled during a
+        send, or accounts reaching the step spread over hours, do not send a
+        partial round. Accounts still working then join the next round."""
+        if self.sending or not self.pending or self.disabled:
+            return False
+        if _now() - self.last_activity >= self.max_wait_s:
+            return True
+        return self.waiting >= self.members and _now() - self.last_ask >= self.settle_s
 
     def _send_locked(self) -> None:
         """Called with the lock held; sends what is pending without it. Every
         key of the batch gets an entry, whatever happens, so no account waits
         for an answer that will never come (#120 review)."""
         batch, self.pending = self.pending, {}
+        self.inflight = set(batch)
         self.sending = True
         self.cv.release()
         try:
             got = self._run_batch(batch)
         except Exception as exc:  # noqa: BLE001 - a broken batch must not freeze the run
             got = {}
-            if self.current_job:
-                # Its requests are asked again as normal calls: stop the job,
-                # so they are not paid for twice.
+            # Its requests are asked again as normal calls: stop the jobs,
+            # so they are not paid for twice.
+            for job in sorted(self.live_jobs | ({self.current_job} - {""})):
                 try:
-                    self.backend.cancel(self.current_job)
+                    self.backend.cancel(job)
                 except Exception:  # noqa: BLE001 - best effort
-                    pass
+                    log.warning("could not cancel batch job %s", job)
             self.batches.append({"job": self.current_job, "requests": len(batch), "answered": 0,
                                  "fallback": len(batch), "state": "error: %s" % str(exc)[:200], "sent": "",
                                  "finished": _iso(_now()), "minutes": 0})
             self.disabled = True
         finally:
             self.current_job = ""
+            self.live_jobs = set()
             self.cv.acquire()
             self.sending = False
+            self.inflight = set()
+            self.last_activity = _now()
         for k in batch:
             self.answers[k] = got.get(k)
             if got.get(k) is None:
@@ -296,15 +371,28 @@ class BatchBroker:
             mine = {k: v for k, v in batch.items() if k in set(old.get("keys") or [])}
             got.update(self._wait(old, mine))
             batch = {k: v for k, v in batch.items() if k not in mine}
-        if batch and not self.disabled:
-            record = {"job": "", "keys": sorted(batch), "requests": len(batch), "sent": _iso(_now()),
+        # One job per model (a Vertex job runs one model).
+        by_model: dict[str, dict[str, dict]] = {}
+        for k, r in batch.items():
+            by_model.setdefault(_model_id(r["model"]), {})[k] = r
+        # Submit every model's job first, then wait for them, so they run side
+        # by side instead of one after another.
+        sent: list[tuple[dict, dict]] = []
+        for group in by_model.values():
+            if self.disabled:
+                break
+            record = {"job": "", "keys": sorted(group), "requests": len(group), "sent": _iso(_now()),
                       "sent_ts": _now(), "finished": "", "state": "sending", "fallback": 0}
             try:
-                record["job"] = self.backend.submit(batch)
+                record["job"] = self.backend.submit(group)
                 record["state"] = "running"
+                self.live_jobs.add(record["job"])
+                self._save_job(record)
             except Exception as exc:  # noqa: BLE001 - a batch that cannot be sent falls back
                 record.update(state="not sent: %s" % str(exc)[:200], finished=_iso(_now()))
-            got.update(self._wait(record, batch))
+            sent.append((record, group))
+        for record, group in sent:
+            got.update(self._wait(record, group))
         return got
 
     def _wait(self, record: dict, batch: dict[str, dict]) -> dict[str, dict]:
@@ -328,13 +416,18 @@ class BatchBroker:
                     break
                 if state == "failed" or _now() > deadline:
                     record["state"] = "failed" if state == "failed" else "timed out"
+                    cancelled = True
                     try:
                         self.backend.cancel(record["job"])
-                    except Exception:  # noqa: BLE001 - cancelling is best effort
-                        pass
+                    except Exception as exc:  # noqa: BLE001 - cancelling is best effort
+                        cancelled = False
+                        log.warning("batch job %s: cancel refused (%s); not waiting for its output",
+                                    record["job"], str(exc)[:200])
+                    got = self._salvage(record["job"], batch, cancelled)
                     break
                 time.sleep(self.poll_s)
             record["finished"] = _iso(_now())
+        self.live_jobs.discard(record.get("job") or "")
         if record.get("state") != "succeeded":
             self.disabled = True          # the rest of the run uses normal calls
         self.current_job = ""
@@ -351,6 +444,25 @@ class BatchBroker:
                                                          "sent", "finished", "minutes")})
         return answered
 
+    def _salvage(self, job: str, batch: dict[str, dict], cancelled: bool = True) -> dict[str, dict]:
+        """A cancelled job may have finished some answers: wait briefly for
+        Vertex to reach a final state, then read whatever output exists, so
+        work already done is not paid for a second time. Only the requests
+        missing from it are asked as normal calls. When the cancel was refused
+        the job keeps running: no waiting, whatever is readable now is used."""
+        deadline = _now() + (self.cancel_grace_s if cancelled else 0)
+        while _now() < deadline:
+            try:
+                if self.backend.poll(job) != "running":
+                    break
+            except Exception:  # noqa: BLE001 - read what there is
+                break
+            time.sleep(self.poll_s)
+        try:
+            return self.backend.results(job, batch)
+        except Exception:  # noqa: BLE001 - no output: normal calls, as before
+            return {}
+
     def _save_job(self, record: dict) -> None:
         try:
             self.store.save_job(record)
@@ -360,28 +472,54 @@ class BatchBroker:
     def recover(self) -> None:
         """At the start of a restarted run: a job an earlier attempt left
         unfinished is checked once. Its answers are saved if it is done (the
-        restart then finds them), it is marked failed if it failed, and if it
-        is still running it is left to be picked up; close() cancels it at the
-        end if nothing needed it (#120 review)."""
-        for job in list(self.store.jobs):
-            if not job.get("job") or job.get("finished"):
-                continue
-            try:
-                state = self.backend.poll(job["job"])
-            except Exception:  # noqa: BLE001 - checked again when picked up
-                continue
-            if state == "succeeded":
-                try:
-                    got = self.backend.results(job["job"], {k: {} for k in job.get("keys") or []})
-                except Exception:  # noqa: BLE001
+        restart then finds them, and charges them once), it is marked failed
+        if it failed, and a job still running is cancelled now, so it stops
+        billing instead of running until close() (#120 review). Its requests
+        are sent again in a new job. A job that cannot be checked stays as it
+        is; close() cancels it at the end if nothing picked it up. A storage
+        error here turns batching off for the run (normal calls)."""
+        try:
+            for job in list(self.store.jobs):
+                if not job.get("job") or job.get("finished"):
                     continue
-                answered = {k: v for k, v in got.items() if v and v.get("text")}
-                self.store.save_answers(answered)
-                job.update(state="succeeded", finished=_iso(_now()), answered=len(answered))
-                self.store.save_job(job)
-            elif state == "failed":
-                job.update(state="failed", finished=_iso(_now()))
-                self.store.save_job(job)
+                try:
+                    state = self.backend.poll(job["job"])
+                except Exception:  # noqa: BLE001 - checked again when picked up
+                    continue
+                if state == "succeeded":
+                    try:
+                        got = self.backend.results(job["job"], {k: {} for k in job.get("keys") or []})
+                    except Exception:  # noqa: BLE001
+                        continue
+                    answered = {k: v for k, v in got.items() if v and v.get("text")}
+                    self.store.save_answers(answered)
+                    with self.cv:
+                        self.unpaid.update(answered)
+                    job.update(state="succeeded", finished=_iso(_now()), answered=len(answered))
+                    self.store.save_job(job)
+                elif state == "failed":
+                    job.update(state="failed", finished=_iso(_now()))
+                    self.store.save_job(job)
+                else:
+                    try:
+                        self.backend.cancel(job["job"])
+                    except Exception as exc:  # noqa: BLE001 - close() tries again
+                        log.warning("batch job %s: cancel refused (%s); close() retries", job["job"], str(exc)[:200])
+                        continue
+                    # What the job had finished is kept (the restart sends the
+                    # same requests, which would be paid for twice): wait
+                    # briefly for Vertex to write it, then read it.
+                    got = self._salvage(job["job"], {k: {} for k in job.get("keys") or []})
+                    answered = {k: v for k, v in got.items() if v and v.get("text")}
+                    self.store.save_answers(answered)
+                    with self.cv:
+                        self.unpaid.update(answered)
+                    job.update(state=CANCELLED_UNUSED, finished=_iso(_now()), answered=len(answered))
+                    self.store.save_job(job)
+        except OSError:
+            self.disabled = True
+        # A job recover() marked failed turns batching off, as for a failed batch.
+        self.disabled = self.disabled or self.store.failed_before()
 
     def close(self) -> None:
         """At the end of the run: a job left running by an earlier attempt of
@@ -433,7 +571,8 @@ class VertexBatchBackend:
     """Vertex AI batch prediction: the requests are written as JSONL to a
     Cloud Storage bucket, the job reads them and writes its answers next to
     them. Needs a service account (Application Default Credentials) with
-    Vertex AI User and Storage Object Admin on the bucket. A batch may hold
+    Vertex AI User on the project and Storage Object Creator plus Object
+    Viewer on the bucket (Object Admin also works). A batch may hold
     several steps' requests (accounts reach steps at different times)."""
 
     def __init__(self, project: str, location: str, bucket: str, thinking_budget: int = 0, session=None,
@@ -458,9 +597,11 @@ class VertexBatchBackend:
         self.sent += 1
         name = "runs/%s/batch-%d-%s" % (self.run, self.sent, datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S"))
         lines = []
-        model = ""
+        models = {_model_id(r["model"]) for r in batch.values()}
+        if len(models) != 1:
+            raise ValueError("a batch job runs one model, got %s" % sorted(models))
+        model = models.pop()
         for key, r in batch.items():
-            model = model or _model_id(r["model"])
             lines.append(json.dumps({"request": {
                 "contents": [{"role": "user", "parts": [{"text": r["user"]}]}],
                 "systemInstruction": {"parts": [{"text": r["system"]}]},
@@ -515,7 +656,7 @@ class VertexBatchBackend:
             if not obj.get("name", "").endswith(".jsonl"):
                 continue
             body = self.http.get("https://storage.googleapis.com/storage/v1/b/%s/o/%s" % (
-                self.bucket, obj["name"].replace("/", "%2F")), params={"alt": "media"}, timeout=600)
+                self.bucket, urllib.parse.quote(obj["name"], safe="")), params={"alt": "media"}, timeout=600)
             body.raise_for_status()
             for line in body.text.splitlines():
                 try:
@@ -527,4 +668,5 @@ class VertexBatchBackend:
         return got
 
     def cancel(self, job: str) -> None:
-        self.http.post("https://%s/v1/%s:cancel" % (self.host, job), timeout=60)
+        r = self.http.post("https://%s/v1/%s:cancel" % (self.host, job), timeout=60)
+        r.raise_for_status()
