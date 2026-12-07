@@ -193,3 +193,13 @@ def test_a_report_that_was_not_sent_fails_the_job_but_closes_the_month(job):
     run, runs = job
     code, _calls, _ = run(FAKE_REPORT_EXIT="3")
     assert code == 2 and (runs / MONTH / ".complete").exists()
+
+
+def test_a_chosen_month_searches_the_whole_year(job):
+    run, _runs = job
+    this_month = str(datetime.now(UTC).month)
+    other = str(datetime.now(UTC).month % 12 + 1)
+    code, calls, _ = run(LIVE_SIGNALS_FULL_YEAR_MONTHS="%s 0%s" % (other, this_month))
+    assert code == 0 and "--full-year" in calls[0]
+    code, calls, _ = run(LIVE_SIGNALS_FULL_YEAR_MONTHS=other, LIVE_SIGNALS_NEW_RUN="1")
+    assert "--full-year" not in calls[0]

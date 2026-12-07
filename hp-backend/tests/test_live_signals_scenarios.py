@@ -2003,10 +2003,20 @@ def test_a_failed_direct_read_falls_back_to_the_search(offline):
         assert exa.searched and not out.get("read_direct"), page.get("title")
 
 
-def test_a_japanese_headline_matches_the_page_opening():
-    c = {**GN, "title": "マツダ、広島に部品輸出拠点を新設 - 日本経済新聞"}
-    page = {"title": "", "text": "マツダ、広島に部品輸出拠点を新設。マツダは6日、" + "本文" * 200}
-    assert fetch.read_is_the_article(c, page)
+def test_a_direct_read_needs_the_page_title_to_match_like_a_search_hit():
+    jp = {**GN, "title": "マツダ、広島に部品輸出拠点を新設 - 日本経済新聞"}
+    body = "マツダ、広島に部品輸出拠点を新設。マツダは6日、" + "本文" * 200
+    assert fetch.read_is_the_article(jp, {"title": "マツダ、広島に部品輸出拠点を新設", "text": body})
+    assert not fetch.read_is_the_article(jp, {"title": "", "text": body})     # no title: the search follows
+    # Second review, reproduced: all of these were taken at 0.6.
+    page = "Text of the article. " * 30
+    assert not fetch.read_is_the_article({**GN, "title": "HP names new CFO for Asia - Reuters"},
+                                         {"title": "HP names new CTO for Asia", "text": page})
+    assert not fetch.read_is_the_article({**GN, "title": "Samsung opens new plant in Vietnam - Reuters"},
+                                         {"title": "Samsung opens new plant in Texas", "text": page})
+    section = "Business news. Samsung opens new plant in Vietnam. Other headline. " * 10
+    assert not fetch.read_is_the_article({**GN, "title": "Samsung opens new plant in Vietnam - Reuters"},
+                                         {"title": "Business - Reuters", "text": section})
 
 
 def test_a_direct_read_row_from_a_subsidiary_site_counts_as_that_country():
@@ -2030,7 +2040,7 @@ def test_a_direct_read_row_names_the_outlet_not_google_news():
 def test_rows_carry_a_short_id_and_answers_are_matched_by_it():
     a, b = {"url": "https://news.google.com/rss/articles/aaa"}, {"url": "https://news.google.com/rss/articles/bbb"}
     sent = json.loads(fetch.items_json([{"n": 0, **a, "headline": "x"}, {"n": 1, **b, "headline": "y"}]))
-    assert sent[0]["id"] == fetch.row_id(a["url"]) and len(sent[0]["id"]) == 7 and sent[0]["id"] != sent[1]["id"]
+    assert sent[0]["id"] == fetch.row_id(a["url"]) and len(sent[0]["id"]) == 11 and sent[0]["id"] != sent[1]["id"]
     ok = {"items": [{"n": 0, "id": sent[0]["id"], "keep": True}, {"n": 1, "id": sent[1]["id"], "keep": False}]}
     assert set(fetch._echoed(ok, [a, b])) == {0, 1}
     swapped = {"items": [{"n": 0, "id": sent[1]["id"], "keep": True}, {"n": 1, "id": sent[0]["id"], "keep": True}]}
@@ -2158,7 +2168,7 @@ def test_when_the_main_copy_cannot_be_read_the_next_copy_is_used(offline):
     exa = _PagesExa({b["url"]: page})                      # the first outlet's page cannot be read
     kept, dropped = _run([a, b], exa, {})
     assert [k["url"] for k in kept] == [b["url"]] and exa.reads == [a["url"], b["url"]]
-    assert a["url"] in kept[0]["supporting_urls"]
+    assert a["url"] not in (kept[0].get("supporting_urls") or "")      # never an unchecked link
     assert {d["reason"].split(" (")[0] for d in dropped if d["url"] == a["url"]} == {"no_article_text"}
 
 
@@ -2177,12 +2187,12 @@ def test_a_story_rejected_for_itself_is_not_looked_up_again(offline):
     assert any(d["url"] == b["url"] and "rejected: not_relevant" in d["reason"] for d in dropped)
 
 
-def test_when_the_main_copy_passes_the_others_are_its_supporting_links(offline):
+def test_when_the_main_copy_passes_the_others_are_logged_not_added_as_support(offline):
     a, b, page = _copies()
     exa = _PagesExa({a["url"]: page, b["url"]: page})
     kept, dropped = _run([a, b], exa, {})
     assert [k["url"] for k in kept] == [a["url"]] and exa.reads == [a["url"]]
-    assert b["url"] in kept[0]["supporting_urls"]
+    assert b["url"] not in (kept[0].get("supporting_urls") or "")      # second review: it was not checked
     assert any(d["url"] == b["url"] and d["reason"].startswith("same_story_as") for d in dropped)
 
 
@@ -2332,3 +2342,46 @@ def test_saved_fetches_never_carry_backup_copies(tmp_path):
     (tmp_path / "X").mkdir()
     fetch.save_fetched(tmp_path, state)
     assert "_backups" not in (tmp_path / "X" / fetch.FETCHED).read_text(encoding="utf-8")
+
+
+# --- second review of #119 ---------------------------------------------------------------
+
+def test_different_stories_with_alike_headlines_are_not_one_story():
+    leaders, riders = fetch.same_story_groups([_gn("a", "Samsung opens new plant in Vietnam", "x.com"),
+                                               _gn("b", "Samsung opens new plant in Texas", "y.com")])
+    assert len(leaders) == 2 and not riders
+
+
+def test_row_ids_stay_unique_within_a_request_even_if_two_links_clash(monkeypatch):
+    monkeypatch.setattr(fetch, "row_id", lambda _url: "rsame")
+    ids = fetch.row_ids(["https://a.com/1", "https://b.com/2", "https://a.com/1"])
+    assert ids[0] != ids[1] and ids[0] == ids[2]
+    answer = {"items": [{"n": 0, "id": ids[0]}, {"n": 1, "id": ids[1]}]}
+    assert set(fetch._echoed(answer, [{"url": "https://a.com/1"}, {"url": "https://b.com/2"}])) == {0, 1}
+
+
+def test_carried_rows_count_as_coverage_for_the_fallback(tmp_path):
+    args = _history(tmp_path, [VALID, {**VALID, "event_url": "https://a.com/3", "signal_categories": "Strategic"}],
+                    report={"run_date": _days_ago(30)})
+    assert fetch.carried_topic_groups(args, "ACC", SINCE) == {fetch.TOPIC_TO_GROUP["ai_genai_ml_initiatives"]}
+    assert fetch.carried_topic_groups(SimpleNamespace(state_dir="", previous_run=""), "ACC", SINCE) == set()
+
+
+def test_a_known_headline_is_skipped_up_to_30_days_from_its_date():
+    known = {(fetch.norm_title("ANZ cuts home loan rates"), "2026-08-01")}
+    assert fetch.known_headline({"title": "ANZ cuts home loan rates", "published": "2026-08-31"}, known)
+    assert not fetch.known_headline({"title": "ANZ cuts home loan rates", "published": "2026-09-01"}, known)
+    assert fetch.known_headline({"title": "ANZ cuts home loan rates", "published": ""}, known)
+
+
+def test_a_history_run_older_than_the_year_searches_from_the_year_start(tmp_path):
+    args = _history(tmp_path, [VALID], report={"run_date": _days_ago(fetch.WINDOW_DAYS + 40)})
+    assert fetch.search_window(args, "ACC", SINCE)[2] == SINCE
+
+
+def test_a_row_dated_on_the_cutoff_day_is_carried(tmp_path):
+    args = _history(tmp_path, [{**VALID, "event_date": SINCE}, {**VALID, "event_url": "https://a.com/9",
+                                                                 "event_date": _days_ago(fetch.WINDOW_DAYS + 1)}],
+                    report={"run_date": _days_ago(30)})
+    history, _ = fetch.history_file(args, "ACC")
+    assert [r["event_url"] for r in fetch.read_previous(history, SINCE)] == ["https://a.com/1"]

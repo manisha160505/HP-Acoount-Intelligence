@@ -46,9 +46,14 @@ file.
   no validated rows (for example the one-off export); when the history run's date
   can't be told; when that run reached its cost cap, had errors, or left stories
   unchecked (`skipped_cap`, `not_checked`, `skipped_limit`); or with `--full-year`.
-- **Not retried:** a headline whose article could not be found
-  (`no_article_text`) is not searched for again once it is older than the window.
-  Run with `--full-year` to search the whole year again.
+- **Not retried:** a story dropped once (article not found yet, date not
+  confirmed, a consent page, indexed late) is not looked at again once it is
+  older than the window. To give such stories another chance, set
+  `LIVE_SIGNALS_FULL_YEAR_MONTHS="1 4 7 10"` in the env file: in those months
+  every account searches the whole year (that month costs more, about as much
+  as the first month). Off by default.
+- **Fallback search:** Google Search through Gemini runs only for topic groups
+  with no news at all in the 12 months, counting the rows carried from history.
 - Each account's `report.json` shows `search_from` and `search_window` (why).
 
 ## One-time setup on the VM
