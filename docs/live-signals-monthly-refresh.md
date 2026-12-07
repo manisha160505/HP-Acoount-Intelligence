@@ -34,6 +34,33 @@ export was never validated and is not carried over. That is deliberate. The
 empty-file guard above keeps an account with few new rows from losing its old
 file.
 
+### How far back each month searches
+
+- **With a history file** that has validated rows (rows this script wrote), the
+  month searches from the history run's date minus 7 days. That date is the run's
+  `run_date` in its `report.json` (older runs: worked out from `fetched.json`, or
+  the state file's `loaded_at`). So after a missed month the search reaches back
+  to the last loaded run, not just to recent weeks. Links and headlines already
+  in the carried rows are skipped.
+- **The whole year is searched** when there is no history; when the history has
+  no validated rows (for example the one-off export); when the history run's date
+  can't be told; or with `--full-year`.
+- **The last run's window is searched again** (from that run's own start) when it
+  reached its cost cap or search share, had errors, or left stories unchecked
+  (`skipped_cap`, `not_checked`, `skipped_limit`). A month that was itself such a
+  second try isn't tried a third time.
+- **Not retried:** a story dropped once (article not found yet, date not
+  confirmed, a consent page, indexed late) is not looked at again once it is
+  older than the window. To give such stories another chance, set
+  `LIVE_SIGNALS_FULL_YEAR_MONTHS="1 4 7 10"` (or `1,4,7,10`) in the env file:
+  in those months every account searches the whole year. Each such month costs
+  about as much as the first month (USD 200–220), so four a year add roughly
+  USD 25–30 a month on average. Off by default; a value that isn't a month stops
+  the run with an error.
+- **Fallback search:** Google Search through Gemini runs only for topic groups
+  with no news at all in the 12 months, counting the rows carried from history.
+- Each account's `report.json` shows `search_from` and `search_window` (why).
+
 ## One-time setup on the VM
 
 1. Add `EXA_API_KEY=...` to the backend's `.env`.

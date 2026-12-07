@@ -15,6 +15,7 @@ import importlib.util
 import json
 import os
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -1864,3 +1865,709 @@ def test_an_exa_error_page_that_is_not_json_reports_its_status(monkeypatch):
     exa = fetch.Exa.__new__(fetch.Exa)
     exa.key, exa.meter = "k", fetch.Meter()
     assert exa.contents(["https://a.com/x"]) == {} and any("HTTP 502" in e for e in exa.meter.errors)
+
+
+# --- cost cut (4 Dec 2026) ----------------------------------------------------------
+
+def test_the_google_news_window_follows_the_search_window():
+    year = (fetch.now() - fetch.timedelta(days=365)).date().isoformat()
+    recent = (fetch.now() - fetch.timedelta(days=45)).date().isoformat()
+    assert fetch.rss_window(year) == "1y" and fetch.rss_window(recent) == "45d"
+
+
+def test_an_article_is_looked_up_once(offline):
+    calls = []
+
+    class OneExa:
+        def search(self, name, query, **_kw):
+            calls.append(name)
+            return []
+    c = {"url": "https://news.google.com/rss/articles/x", "title": "Mazda opens plant - Nikkei",
+         "publisher": "Nikkei", "text": "", "found_by": "google_news_rss", "published": "2026-11-01"}
+    fetch.resolve(c, OneExa(), "2025-12-01")
+    assert len(calls) == 1
+
+
+def test_look_ups_stop_at_the_limit_local_language_first_to_go(monkeypatch):
+    looked = []
+    monkeypatch.setattr(fetch, "validate", lambda _gem, _acc, cands, _since, _dropped, **_kw: list(cands))
+    monkeypatch.setattr(fetch, "resolve", lambda c, _exa, _since: (looked.append(c["title"]), c)[1])
+
+    class LimitedExa:
+        resolves_left = 2
+        meter = fetch.Meter()
+    cands = [{"url": "https://news.google.com/%d" % n, "title": t, "text": "", "found_by": f, "publisher": "",
+              "published": "2026-11-01"}
+             for n, (t, f) in enumerate([("Mazda ryokan tie-up in Kyoto", "google_news_rss_local"),
+                                         ("Mazda opens new plant in Hiroshima", "google_news_rss"),
+                                         ("CX-80 sales double in Europe", "google_news_rss")])]
+    dropped = []
+    fetch.check_and_validate(None, LimitedExa(), {}, cands, "2025-12-01", dropped)
+    assert looked == ["Mazda opens new plant in Hiroshima", "CX-80 sales double in Europe"]
+    assert [d["title"] for d in dropped if d["reason"].startswith("skipped_limit")] == ["Mazda ryokan tie-up in Kyoto"]
+
+
+def test_triage_runs_on_flash_lite_and_falls_back_if_it_fails():
+    models = []
+
+    class Gem:
+        meter = fetch.Meter()
+
+        def triage_model(self):
+            return "google/gemini-2.5-flash-lite"
+
+        def json(self, system, user, model=""):
+            models.append(model)
+            return None if model else {"keep": [0], "reject": {}}
+    kept = fetch.triage(Gem(), {"display_name": "X", "domain": "x.com", "country": "AU"},
+                        [{"title": "t", "publisher": "p", "text": "s"}], [])
+    assert models == ["google/gemini-2.5-flash-lite", ""] and len(kept) == 1
+
+
+def test_flash_lite_is_priced_as_flash_lite():
+    m = fetch.Meter()
+    m.add(lite_in=1_000_000, lite_out=1_000_000)
+    assert abs(m.gemini_usd() - (fetch.LITE_IN_PER_M + fetch.LITE_OUT_PER_M)) < 1e-9
+
+
+
+def test_one_story_is_looked_up_once_and_its_other_links_are_kept():
+    a = {"url": "https://news.google.com/1", "title": "Mazda posts record first-half sales - Nikkei", "published": "2026-11-08"}
+    b = {"url": "https://news.google.com/2", "title": "Mazda posts record first half sales - Reuters", "published": "2026-11-09"}
+    c = {"url": "https://news.google.com/3", "title": "Mazda opens parts hub in Hiroshima", "published": "2026-11-09"}
+    leaders, riders = fetch.same_story_groups([a, b, c])
+    assert leaders == [a, c] and riders[id(a)] == [b]
+
+
+def test_the_pre_check_asks_flash_lite_for_a_short_answer():
+    models, systems = [], []
+
+    class Gem:
+        meter = fetch.Meter()
+
+        def triage_model(self):
+            return "google/gemini-2.5-flash-lite"
+
+        def json(self, system, user, model=""):
+            models.append(model)
+            systems.append(system)
+            items = json.loads(user[user.index("["):])
+            return {"items": [{"n": i["n"], "url": i["url"], "keep": True} for i in items]}
+    cands = [{"url": "https://news.google.com/x", "title": "Mazda opens plant", "publisher": "p", "published": "",
+              "text": ""}]
+    kept = fetch.validate(Gem(), {"display_name": "MAZDA", "domain": "mazda.com", "country": "JP"}, cands,
+                          "2025-12-01", [], precheck=True)
+    assert kept == cands and models == ["google/gemini-2.5-flash-lite"]
+    assert "ANSWER FORMAT IN PRE-CHECK MODE" in systems[0]
+
+
+# --- direct read of the Google News link (cost review) -------------------------------
+
+@pytest.fixture
+def offline(monkeypatch):
+    """Following a Google News link stays on the link (no network in tests)."""
+    monkeypatch.setattr(fetch, "follow_redirect", lambda url: (url, 200))
+
+
+class _ReadExa:
+    def __init__(self, page):
+        self.page, self.searched = page, []
+        self.meter = fetch.Meter()
+
+    def read(self, _url):
+        return self.page
+
+    def search(self, name, query, **_kw):
+        self.searched.append(name)
+        return []
+
+
+GN = {"url": "https://news.google.com/rss/articles/abc", "title": "Mazda opens parts export base in Hiroshima - Nikkei",
+      "publisher": "Nikkei", "publisher_site": "nikkei.com", "text": "", "found_by": "google_news_rss",
+      "published": "2026-11-06"}
+
+
+def test_a_google_news_article_is_read_directly_without_a_search(offline):
+    page = {"title": "Mazda opens parts export base in Hiroshima", "text": "Mazda opened a new parts export base " * 20}
+    exa = _ReadExa(page)
+    out = fetch.resolve(dict(GN), exa, "2025-12-01")
+    assert exa.searched == [] and out["read_direct"] and out["url"] == GN["url"]
+    assert not fetch.needs_text(out) and out["publisher"] == "nikkei.com" and out["published"] == "2026-11-06"
+
+
+def test_a_failed_direct_read_falls_back_to_the_search(offline):
+    for page in ({}, {"title": "Nikkei home", "text": "Top stories today " * 30},
+                 {"title": "Mazda opens parts export base in Hiroshima", "text": "short"}):
+        exa = _ReadExa(page)
+        out = fetch.resolve(dict(GN), exa, "2025-12-01")
+        assert exa.searched and not out.get("read_direct"), page.get("title")
+
+
+def test_a_direct_read_needs_the_page_title_to_match_like_a_search_hit():
+    jp = {**GN, "title": "マツダ、広島に部品輸出拠点を新設 - 日本経済新聞"}
+    body = "マツダ、広島に部品輸出拠点を新設。マツダは6日、" + "本文" * 200
+    assert fetch.read_is_the_article(jp, {"title": "マツダ、広島に部品輸出拠点を新設", "text": body})
+    assert not fetch.read_is_the_article(jp, {"title": "", "text": body})     # no title: the search follows
+    # Second review, reproduced: all of these were taken at 0.6.
+    page = "Text of the article. " * 30
+    assert not fetch.read_is_the_article({**GN, "title": "HP names new CFO for Asia - Reuters"},
+                                         {"title": "HP names new CTO for Asia", "text": page})
+    assert not fetch.read_is_the_article({**GN, "title": "Samsung opens new plant in Vietnam - Reuters"},
+                                         {"title": "Samsung opens new plant in Texas", "text": page})
+    section = "Business news. Samsung opens new plant in Vietnam. Other headline. " * 10
+    assert not fetch.read_is_the_article({**GN, "title": "Samsung opens new plant in Vietnam - Reuters"},
+                                         {"title": "Business - Reuters", "text": section})
+
+
+def test_a_direct_read_row_from_a_subsidiary_site_counts_as_that_country():
+    acc = {"account_slug": "ANZ_HOLDINGS_NEW_ZEALAND_LIMITED", "display_name": "ANZ HOLDINGS (NEW ZEALAND) LIMITED",
+           "country": "NZ", "parent_child_role": "Child",
+           "group_members": [("AUSTRALIA AND NEW ZEALAND BANKING GROUP LTD", "Parent", "AU")]}
+    row = {"url": "https://news.google.com/rss/articles/x", "publisher_site": "rnz.co.nz", "headline": "ANZ closes branch",
+           "evidence": "ANZ will close the branch.", "summary": ""}
+    assert fetch.keep_group_news_that_covers(acc, [row], []) == [row]
+
+
+def test_a_direct_read_row_names_the_outlet_not_google_news():
+    c = {**GN, "text": "Mazda opened a new parts export base in Hiroshima today. " * 10, "read_direct": True}
+    row, dropped = _one(c, {"event_date": "2026-11-06", "evidence": "Mazda opened a new parts export base in Hiroshima today."})
+    assert row is not None, dropped
+    assert row["publisher"] == "nikkei.com"
+
+
+# --- short answers: a row id instead of the link (cost review) -----------------------
+
+def test_rows_carry_a_short_id_and_answers_are_matched_by_it():
+    a, b = {"url": "https://news.google.com/rss/articles/aaa"}, {"url": "https://news.google.com/rss/articles/bbb"}
+    sent = json.loads(fetch.items_json([{"n": 0, **a, "headline": "x"}, {"n": 1, **b, "headline": "y"}]))
+    assert sent[0]["id"] == fetch.row_id(a["url"]) and len(sent[0]["id"]) == 11 and sent[0]["id"] != sent[1]["id"]
+    ok = {"items": [{"n": 0, "id": sent[0]["id"], "keep": True}, {"n": 1, "id": sent[1]["id"], "keep": False}]}
+    assert set(fetch._echoed(ok, [a, b])) == {0, 1}
+    swapped = {"items": [{"n": 0, "id": sent[1]["id"], "keep": True}, {"n": 1, "id": sent[0]["id"], "keep": True}]}
+    assert fetch._echoed(swapped, [a, b]) == {}          # numbered for one row, written about another
+    by_link = {"items": [{"n": 0, "url": a["url"], "keep": True}]}
+    assert set(fetch._echoed(by_link, [a, b])) == {0}    # an answer that repeats the link still counts
+
+
+def test_answers_ask_for_the_row_id_not_the_link():
+    for prompt in (fetch.VALIDATE_SYSTEM, fetch.PRECHECK_NOTE, fetch.CHECK_SYSTEM, fetch.OLD_SCREEN_SYSTEM,
+                   fetch.EVIDENCE_SYSTEM):
+        assert '"id"' in prompt and "URL exactly as given" not in prompt
+
+
+# --- review of #119: the search window -------------------------------------------------
+
+def _history(tmp_path, rows, report=None, fetched=None):
+    run = tmp_path / "run_prev"
+    (run / "ACC").mkdir(parents=True)
+    cols = ["event_url", "event_headline", "event_date", "signal_categories", "supporting_urls"]
+    with (run / "ACC" / "google_news.csv").open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=cols)
+        w.writeheader()
+        w.writerows(rows)
+    if report is not None:
+        (run / "ACC" / "report.json").write_text(json.dumps(report), encoding="utf-8")
+    if fetched is not None:
+        (run / "ACC" / fetch.FETCHED).write_text(json.dumps(fetched), encoding="utf-8")
+    return SimpleNamespace(state_dir="", previous_run=str(run), full_year=False)
+
+
+def _days_ago(n):
+    return (fetch.now() - fetch.timedelta(days=n)).date().isoformat()
+
+
+SINCE = _days_ago(fetch.WINDOW_DAYS)
+VALID = {"event_url": "https://a.com/1", "event_headline": "ANZ opens AI hub", "event_date": _days_ago(40),
+         "signal_categories": "ai_genai_ml_initiatives", "supporting_urls": "https://b.com/2"}
+
+
+def test_a_history_without_validated_rows_searches_the_whole_year_and_skips_nothing(tmp_path):
+    export = {**VALID, "signal_categories": "Strategic"}          # the one-off export: no topic of ours
+    args = _history(tmp_path, [export], report={"run_date": _days_ago(30)})
+    urls, titles, start, why = fetch.search_window(args, "ACC", SINCE)
+    assert start == SINCE and not urls and not titles and "no validated rows" in why
+
+
+def test_after_a_missed_month_the_search_reaches_back_to_the_last_run(tmp_path):
+    args = _history(tmp_path, [VALID], report={"run_date": _days_ago(75), "capped": "no", "errors": 0,
+                                               "dropped_by_reason": "{}"})
+    urls, titles, start, _why = fetch.search_window(args, "ACC", SINCE)
+    assert start == _days_ago(75 + fetch.HISTORY_MARGIN_DAYS)
+    assert fetch.norm_url("https://b.com/2") in urls
+    assert (fetch.norm_title("ANZ opens AI hub"), _days_ago(40)) in titles
+
+
+def test_the_run_date_of_an_older_history_comes_from_its_saved_fetch(tmp_path):
+    args = _history(tmp_path, [VALID], fetched={"since": _days_ago(fetch.WINDOW_DAYS + 33)})
+    _u, _t, start, _why = fetch.search_window(args, "ACC", SINCE)
+    assert start == _days_ago(33 + fetch.HISTORY_MARGIN_DAYS)
+
+
+def test_an_unknown_date_or_an_unfinished_last_run_searches_the_whole_year(tmp_path):
+    args = _history(tmp_path, [VALID])
+    assert fetch.search_window(args, "ACC", SINCE)[2] == SINCE                   # no date
+    for report in ({"run_date": _days_ago(30), "capped": "yes"},
+                   {"run_date": _days_ago(30), "errors": 2},
+                   # the keys as finish_account writes them: "stage:reason"
+                   {"run_date": _days_ago(30),
+                    "dropped_by_reason": json.dumps({"resolve:skipped_limit (article not looked up)": 3})},
+                   {"run_date": _days_ago(30),
+                    "dropped_by_reason": json.dumps({"validate:not_checked (model error after retr": 1})}):
+        args = _history(tmp_path / str(len(str(report))), [VALID], report=report)
+        _u, _t, start, why = fetch.search_window(args, "ACC", SINCE)
+        # No start recorded for that run: searched again from the 12-month start.
+        assert start == SINCE and why.startswith(("whole year", fetch.RETRY_NOTE)), report
+
+
+# --- review of #119: copies of a story are backups until one passes -----------------------
+
+def _gn(n, title, site):
+    return {"url": "https://news.google.com/rss/articles/%s" % n, "title": "%s - %s" % (title, site),
+            "publisher": site, "publisher_site": site, "text": "", "found_by": "google_news_rss",
+            "published": "2026-11-20"}
+
+
+class _PagesExa:
+    def __init__(self, pages):
+        self.pages, self.reads, self.meter, self.resolves_left = pages, [], fetch.Meter(), None
+
+    def read(self, url):
+        self.reads.append(url)
+        return self.pages.get(url, {})
+
+    def search(self, *_a, **_kw):
+        return []
+
+
+HUB = "ANZ opens new AI hub in Auckland"
+HUB_TEXT = "ANZ opened a new AI hub in Auckland on 20 November 2026. " + "It will employ engineers. " * 20
+
+
+def _copies():
+    a, b = _gn("a", HUB, "nzherald.co.nz"), _gn("b", HUB, "stuff.co.nz")
+    page = {"title": HUB, "text": HUB_TEXT}
+    return a, b, page
+
+
+class _FullCheckGemini(FakeGemini):
+    """Its verdicts apply to the full validation only; the pre-check keeps all."""
+
+    def json(self, system, user):
+        if fetch.PRECHECK_NOTE[:40] in system:
+            return FakeGemini.json(FakeGemini(), system, user)
+        return super().json(system, user)
+
+
+def _run(cands, exa, verdicts):
+    dropped = []
+    gem = _FullCheckGemini(verdicts={c["url"]: {"event_date": "2026-11-20", **verdicts.get(c["url"], {})} for c in cands})
+    return fetch.check_and_validate(gem, exa, ACC, cands, CUTOFF, dropped), dropped
+
+
+def test_when_the_main_copy_cannot_be_read_the_next_copy_is_used(offline):
+    a, b, page = _copies()
+    exa = _PagesExa({b["url"]: page})                      # the first outlet's page cannot be read
+    kept, dropped = _run([a, b], exa, {})
+    assert [k["url"] for k in kept] == [b["url"]] and exa.reads == [a["url"], b["url"]]
+    assert a["url"] not in (kept[0].get("supporting_urls") or "")      # never an unchecked link
+    assert {d["reason"].split(" (")[0] for d in dropped if d["url"] == a["url"]} == {"no_article_text"}
+
+
+def test_when_the_main_copy_fails_on_its_own_text_the_next_copy_is_checked(offline):
+    a, b, page = _copies()
+    exa = _PagesExa({a["url"]: page, b["url"]: page})
+    kept, _dropped = _run([a, b], exa, {a["url"]: {"keep": False, "reason": "unsupported"}})
+    assert [k["url"] for k in kept] == [b["url"]]
+
+
+def test_a_story_rejected_for_itself_is_not_looked_up_again(offline):
+    a, b, page = _copies()
+    exa = _PagesExa({a["url"]: page, b["url"]: page})
+    kept, dropped = _run([a, b], exa, {a["url"]: {"keep": False, "reason": "not_relevant"}})
+    assert kept == [] and exa.reads == [a["url"]]
+    assert any(d["url"] == b["url"] and "rejected: not_relevant" in d["reason"] for d in dropped)
+
+
+def test_when_the_main_copy_passes_the_others_are_logged_not_added_as_support(offline):
+    a, b, page = _copies()
+    exa = _PagesExa({a["url"]: page, b["url"]: page})
+    kept, dropped = _run([a, b], exa, {})
+    assert [k["url"] for k in kept] == [a["url"]] and exa.reads == [a["url"]]
+    assert b["url"] not in (kept[0].get("supporting_urls") or "")      # second review: it was not checked
+    assert any(d["url"] == b["url"] and d["reason"].startswith("same_story_as") for d in dropped)
+
+
+def test_a_cfo_and_a_cro_appointment_are_not_one_story():
+    leaders, riders = fetch.same_story_groups([_gn("a", "ANZ appoints Jane Lee as CFO", "x.com"),
+                                               _gn("b", "ANZ appoints Jane Lee as CRO", "y.com")])
+    assert len(leaders) == 2 and not riders
+
+
+def test_a_limit_of_zero_left_means_no_more_look_ups(offline):
+    a, b, page = _copies()
+    other = _gn("c", "ANZ closes Wellington branch", "rnz.co.nz")
+    exa = _PagesExa({a["url"]: page, b["url"]: page})
+    exa.resolves_left = 0
+    kept, dropped = _run([a, b, other], exa, {})
+    assert kept == [] and exa.reads == []
+    assert sum(1 for d in dropped if d["reason"].startswith("skipped_limit")) == 3
+
+
+# --- review of #119: the row id through the full validation --------------------------------
+
+class _IdGemini(FakeGemini):
+    """Answers with the row id, not the link; misnumbered in batches of several."""
+
+    def json(self, system, user):
+        res = super().json(system, user)
+        items = _payload(user)
+        for i, v in enumerate(res["items"]):
+            src = items[(i + 1) % len(items)] if self.misnumber and len(items) > 1 else items[i]
+            v.pop("url", None)
+            v["id"] = src["id"]
+        return res
+
+
+def test_validation_matches_answers_by_row_id_and_retries_swapped_ones():
+    cands = [cand("https://a.com/%d" % i, "ANZ NZ news number %d" % i,
+                  "ANZ NZ announced item %d in Auckland on 20 November 2026. More text follows here." % i,
+                  "2026-11-20")
+             for i in range(3)]
+    verdicts = {c["url"]: {"event_date": "2026-11-20"} for c in cands}
+    for misnumber in (False, True):
+        dropped = []
+        kept = fetch.validate(_IdGemini(verdicts=verdicts, misnumber=misnumber), ACC, [dict(c) for c in cands],
+                              CUTOFF, dropped)
+        assert sorted(k["url"] for k in kept) == sorted(c["url"] for c in cands), (misnumber, dropped)
+        for k in kept:
+            assert k["headline"].endswith(k["url"][-1]) or k["url"][-1] in k["headline"]
+
+
+# --- review of #119: Exa reads that fail, and the page check of a directly read row ---------
+
+class _Reply:
+    def __init__(self, status=200, body=None, raw=b"x"):
+        self.status_code, self.ok, self._body, self.content, self.text = status, status < 400, body, raw, ""
+
+    def json(self):
+        if isinstance(self._body, Exception):
+            raise self._body
+        return self._body
+
+
+def test_a_direct_read_survives_errors_odd_replies_and_the_cap(tmp_path, monkeypatch):
+    for reply in (_Reply(500, {}), _Reply(200, ValueError("not json")), _Reply(200, ["a list"]),
+                  _Reply(200, {"results": ["not a dict"]})):
+        monkeypatch.setattr(fetch.requests, "post", lambda *_a, _r=reply, **_kw: _r)
+        exa = fetch.Exa("k", fetch.Meter(), tmp_path)
+        assert exa.read("https://news.google.com/rss/articles/x") == {}
+    exa = fetch.Exa("k", fetch.Meter(), tmp_path)
+    exa.meter.cap_usd, exa.meter.carried_usd = 1.0, 1.0
+    monkeypatch.setattr(fetch.requests, "post", lambda *_a, **_kw: pytest.fail("no call past the cap"))
+    assert exa.read("https://news.google.com/rss/articles/x") == {} and exa.meter.skipped_cap == 1
+
+
+def test_the_page_check_of_a_directly_read_row_matches_the_address_asked_for(tmp_path, monkeypatch):
+    gn = "https://news.google.com/rss/articles/abc"
+    body = {"results": [{"id": gn, "url": "https://www.nikkei.com/article/1", "text": HUB_TEXT}],
+            "statuses": [{"id": gn, "status": "success"}], "costDollars": {"total": 0.001}}
+    monkeypatch.setattr(fetch.requests, "post", lambda *_a, **_kw: _Reply(200, body))
+    exa = fetch.Exa("k", fetch.Meter(), tmp_path)
+    row = {"url": gn, "headline": HUB, "evidence": "ANZ opened a new AI hub in Auckland on 20 November 2026.",
+           "read_direct": True}
+    assert fetch.page_check(exa, [row], [])[0]["page_check"] == "evidence on page"
+
+
+def test_the_first_filter_and_pre_check_use_the_usual_model_by_default(monkeypatch):
+    # Review of #119: Flash-Lite rejected real news there; it is only used if set.
+    if os.environ.get("LIVE_SIGNALS_TRIAGE_MODEL"):
+        pytest.skip("LIVE_SIGNALS_TRIAGE_MODEL is set in this environment")
+    assert fetch.TRIAGE_MODEL == ""
+    gem = fetch.Gemini.__new__(fetch.Gemini)
+    gem.settings = SimpleNamespace(_google_model=lambda name: "google/" + name)
+    assert gem.triage_model() == ""
+    monkeypatch.setattr(fetch, "TRIAGE_MODEL", "gemini-2.5-flash-lite")
+    assert gem.triage_model() == "google/gemini-2.5-flash-lite"
+
+
+def _final(exa, rows, dropped, gem=None):
+    return fetch.final_checks(gem or FakeGemini(), exa, ACC, rows, dropped, link_check=False)
+
+
+def test_when_a_kept_copy_fails_the_page_check_the_next_copy_is_tried(offline):
+    a, b, page = _copies()
+    exa = _PagesExa({a["url"]: page, b["url"]: page})
+    kept, dropped = _run([a, b], exa, {})
+    assert [k["url"] for k in kept] == [a["url"]] and kept[0]["_backups"] == [b]
+    # The first outlet's page no longer carries the evidence; the second's does.
+    exa.contents = lambda urls: {fetch.norm_url(u): HUB_TEXT if u == b["url"] else "Other news today. " * 30
+                                 for u in urls}
+    after = _final(exa, kept, dropped)
+    assert after == []
+    failed = fetch.failed_on_copy(kept, after, dropped)
+    gem = _FullCheckGemini(verdicts={b["url"]: {"event_date": "2026-11-20"}})
+    again = _final(exa, fetch.retry_backups(gem, exa, ACC, failed, CUTOFF, dropped), dropped, gem)
+    assert [k["url"] for k in again] == [b["url"]] and again[0]["page_check"] == "evidence on page"
+    assert not any(d["url"] == b["url"] and d["reason"].startswith("same_story_as") for d in dropped)
+
+
+def test_when_a_kept_copy_fails_the_headline_check_the_next_copy_is_tried(offline):
+    a, b, page = _copies()
+    exa = _PagesExa({a["url"]: page, b["url"]: page})
+    exa.contents = lambda urls: {fetch.norm_url(u): HUB_TEXT for u in urls}
+    kept, dropped = _run([a, b], exa, {})
+    # the article behind the first copy turns out to be another story, twice
+    after = _final(exa, kept, dropped, FakeGemini(checks={a["url"]: {"same_story": False, "reason": "other"}}))
+    failed = fetch.failed_on_copy(kept, after, dropped)
+    assert [k["url"] for k in failed] == [a["url"]]
+
+
+def test_a_story_rejected_for_itself_after_validation_is_not_retried(offline):
+    a, b, page = _copies()
+    exa = _PagesExa({a["url"]: page, b["url"]: page})
+    exa.contents = lambda urls: {fetch.norm_url(u): HUB_TEXT for u in urls}
+    kept, dropped = _run([a, b], exa, {})
+    after = _final(exa, kept, dropped, FakeGemini(checks={a["url"]: {"same_story": True, "news_event": False,
+                                                                       "reason": "opinion"}}))
+    assert after == [] and fetch.failed_on_copy(kept, after, dropped) == []
+
+
+def test_a_known_headline_is_skipped_only_near_its_own_date():
+    known = {(fetch.norm_title("ANZ cuts home loan rates"), "2026-08-01")}
+    near = {"title": "ANZ cuts home loan rates", "published": "2026-08-10"}
+    later = {"title": "ANZ cuts home loan rates", "published": "2026-11-20"}
+    assert fetch.known_headline(near, known) and not fetch.known_headline(later, known)
+
+
+def test_saved_fetches_never_carry_backup_copies(tmp_path):
+    row = {"url": "https://a.com/1", "_backups": [{"url": "https://b.com/2"}]}
+    state = {"acc": {"account_slug": "X"}, "meter": fetch.Meter(), "dropped": [dict(row)], "kept": [dict(row)],
+             "handoff": []}
+    (tmp_path / "X").mkdir()
+    fetch.save_fetched(tmp_path, state)
+    assert "_backups" not in (tmp_path / "X" / fetch.FETCHED).read_text(encoding="utf-8")
+
+
+# --- second review of #119 ---------------------------------------------------------------
+
+def test_different_stories_with_alike_headlines_are_not_one_story():
+    leaders, riders = fetch.same_story_groups([_gn("a", "Samsung opens new plant in Vietnam", "x.com"),
+                                               _gn("b", "Samsung opens new plant in Texas", "y.com")])
+    assert len(leaders) == 2 and not riders
+
+
+def test_row_ids_stay_unique_within_a_request_even_if_two_links_clash(monkeypatch):
+    monkeypatch.setattr(fetch, "row_id", lambda _url: "rsame")
+    ids = fetch.row_ids(["https://a.com/1", "https://b.com/2", "https://a.com/1"])
+    assert ids[0] != ids[1] and ids[0] == ids[2]
+    answer = {"items": [{"n": 0, "id": ids[0]}, {"n": 1, "id": ids[1]}]}
+    assert set(fetch._echoed(answer, [{"url": "https://a.com/1"}, {"url": "https://b.com/2"}])) == {0, 1}
+
+
+def test_carried_rows_count_as_coverage_for_the_fallback(tmp_path):
+    args = _history(tmp_path, [VALID, {**VALID, "event_url": "https://a.com/3", "signal_categories": "Strategic"}],
+                    report={"run_date": _days_ago(30)})
+    assert fetch.carried_topic_groups(args, "ACC", SINCE) == {fetch.TOPIC_TO_GROUP["ai_genai_ml_initiatives"]}
+    assert fetch.carried_topic_groups(SimpleNamespace(state_dir="", previous_run=""), "ACC", SINCE) == set()
+
+
+def test_a_known_headline_is_skipped_up_to_30_days_from_its_date():
+    known = {(fetch.norm_title("ANZ cuts home loan rates"), "2026-08-01")}
+    assert fetch.known_headline({"title": "ANZ cuts home loan rates", "published": "2026-08-31"}, known)
+    assert not fetch.known_headline({"title": "ANZ cuts home loan rates", "published": "2026-09-01"}, known)
+    assert fetch.known_headline({"title": "ANZ cuts home loan rates", "published": ""}, known)
+
+
+def test_a_history_run_older_than_the_year_searches_from_the_year_start(tmp_path):
+    args = _history(tmp_path, [VALID], report={"run_date": _days_ago(fetch.WINDOW_DAYS + 40)})
+    assert fetch.search_window(args, "ACC", SINCE)[2] == SINCE
+
+
+def test_a_row_dated_on_the_cutoff_day_is_carried(tmp_path):
+    args = _history(tmp_path, [{**VALID, "event_date": SINCE}, {**VALID, "event_url": "https://a.com/9",
+                                                                 "event_date": _days_ago(fetch.WINDOW_DAYS + 1)}],
+                    report={"run_date": _days_ago(30)})
+    history, _ = fetch.history_file(args, "ACC")
+    assert [r["event_url"] for r in fetch.read_previous(history, SINCE)] == ["https://a.com/1"]
+
+
+
+# --- independent review of #119 (round 3) --------------------------------------------------
+
+def test_an_unfinished_last_run_is_searched_again_from_its_own_start_once(tmp_path):
+    report = {"run_date": _days_ago(30), "capped": "no", "searches_skipped_at_cap": 4,
+              "search_from": _days_ago(70), "search_window": "since the last run (...)"}
+    args = _history(tmp_path, [VALID], report=report)
+    _u, _t, start, why = fetch.search_window(args, "ACC", SINCE)
+    assert start == _days_ago(70) and why.startswith(fetch.RETRY_NOTE)
+    # That month was itself the second try: the next one is a normal month.
+    again = _history(tmp_path / "next", [VALID], report={**report, "search_window": why})
+    _u, _t, start, why = fetch.search_window(again, "ACC", SINCE)
+    assert start == _days_ago(30 + fetch.HISTORY_MARGIN_DAYS) and why.startswith("since the last run")
+
+
+def test_an_older_run_without_a_report_is_judged_by_its_saved_fetch(tmp_path):
+    args = _history(tmp_path, [VALID], fetched={"since": _days_ago(fetch.WINDOW_DAYS + 30), "skipped_cap": 3})
+    assert fetch.history_unfinished(fetch.history_file(args, "ACC")[0]) == "the last run reached its cost cap"
+
+
+def test_page_titles_lose_up_to_two_outlet_or_section_suffixes():
+    assert fetch.title_variants("マツダ、新拠点を新設：日本経済新聞")[-1] == "マツダ、新拠点を新設"
+    assert fetch.title_variants("Bank names CEO | Business | The Guardian")[-1] == "Bank names CEO"
+    jp = {**GN, "title": "マツダ、広島に部品輸出拠点を新設 - 日本経済新聞"}
+    assert fetch.read_is_the_article(jp, {"title": "マツダ、広島に部品輸出拠点を新設：日本経済新聞",
+                                          "text": "本文" * 200})
+
+
+def test_a_model_error_does_not_pay_for_the_next_copy(offline):
+    a, b, page = _copies()
+    exa = _PagesExa({a["url"]: page, b["url"]: page})
+    kept, _dropped = _run([a, b], exa, {a["url"]: {"keep": False, "reason": "not_checked (model error)"}})
+    assert kept == [] and exa.reads == [a["url"]]
+
+
+# --- review of #119 (round 4): fallback window, copy cap, retried backups --------------------
+
+def _fetch_with_fallback(tmp_path, monkeypatch, rows, items=None):
+    """fetch_account on a history of `rows`; returns the fallback calls (start, groups) and what was checked."""
+    args = _history(tmp_path, rows, report={"run_date": _days_ago(30)})
+    args.__dict__.update(cap_usd=100, resolve_limit=0, max_results=5, skip_fallback=False, skip_link_check=True)
+    seen = {"calls": []}
+
+    class _Meter(fetch.Meter):
+        def persist(self, *_a, **_kw):
+            return None
+
+    monkeypatch.setattr(fetch, "Meter", _Meter)
+    monkeypatch.setattr(fetch, "Exa", lambda *_a, **_kw: SimpleNamespace(meter=fetch.Meter(), resolves_left=None))
+    monkeypatch.setattr(fetch, "Gemini", lambda *_a, **_kw: SimpleNamespace())
+    monkeypatch.setattr(fetch, "local_names", lambda *_a: {"english": "ANZ", "local": []})
+    monkeypatch.setattr(fetch, "collect", lambda *_a, **_kw: [])
+    monkeypatch.setattr(fetch, "triage", lambda _g, _a, cands, _d: cands)
+
+    def fake_fallback(_g, _e, _a, _n, groups, start, _m):
+        seen["calls"].append((start, list(groups)))
+        if items is not None:
+            return [dict(c) for c in items]
+        return [{"url": "https://a.com/3", "title": "New thing", "published": _days_ago(100)},
+                {"url": "https://c.com/%d" % len(seen["calls"]), "title": "ANZ new thing %d" % len(seen["calls"]),
+                 "published": _days_ago(100)}]
+
+    def fake_check(_g, _e, _a, cands, _s, _d):
+        seen.setdefault("checked", []).extend(c["url"] for c in cands)
+        seen.setdefault("checked_titles", []).extend(c["title"] for c in cands)
+        return []
+
+    monkeypatch.setattr(fetch, "fallback", fake_fallback)
+    monkeypatch.setattr(fetch, "check_and_validate", fake_check)
+    monkeypatch.setattr(fetch, "final_checks", lambda _g, _e, _a, kept, _d, **_kw: kept)
+    monkeypatch.setattr(fetch, "split_other_accounts", lambda _a, kept, _d: (kept, []))
+    monkeypatch.setattr(fetch, "keep_group_news_that_covers", lambda _a, kept, _d, _n: kept)
+    monkeypatch.setattr(fetch, "save_fetched", lambda *_a, **_kw: None)
+    state = fetch.fetch_account({**ACC, "account_slug": "ACC"}, args, tmp_path / "out", "key")
+    return seen, state
+
+
+def test_a_newly_empty_group_is_searched_from_the_year_start_and_the_rest_from_the_short_window(tmp_path, monkeypatch):
+    expired = {**VALID, "event_url": "https://a.com/9", "event_headline": "ANZ new branch",
+               "event_date": _days_ago(fetch.WINDOW_DAYS + 5), "signal_categories": "retail_expansion"}
+    recent = {**VALID, "event_url": "https://a.com/3"}          # carried: the AI group is covered
+    seen, state = _fetch_with_fallback(tmp_path, monkeypatch, [expired, recent])
+    g = fetch.TOPIC_TO_GROUP
+    assert state["search_since"] > SINCE
+    assert seen["calls"] == [(SINCE, [g["retail_expansion"]]),
+                             (state["search_since"], [x for x in fetch.TOPIC_GROUPS
+                                                      if x not in (g["retail_expansion"], g["ai_genai_ml_initiatives"])])]
+    assert seen["checked"] == ["https://c.com/1", "https://c.com/2"]      # a.com/3 is in the history: not paid for again
+
+
+def test_a_never_covered_empty_group_keeps_the_short_window(tmp_path, monkeypatch):
+    seen, state = _fetch_with_fallback(tmp_path, monkeypatch, [{**VALID, "event_url": "https://a.com/3"}])
+    covered = fetch.TOPIC_TO_GROUP["ai_genai_ml_initiatives"]
+    assert seen["calls"] == [(state["search_since"], [g for g in fetch.TOPIC_GROUPS if g != covered])]
+    assert state["search_since"] > SINCE
+
+
+def _many(n):
+    return [_gn(str(i), HUB, "outlet%d.com" % i) for i in range(n)]
+
+
+def _run_many(monkeypatch, n, verdict):
+    cands = _many(n)
+    monkeypatch.setattr(fetch, "same_story_groups", lambda pend: ([pend[0]], {id(pend[0]): pend[1:]}))
+    exa = _PagesExa({c["url"]: {"title": HUB, "text": HUB_TEXT} for c in cands})
+    kept, dropped = _run(cands, exa, {c["url"]: verdict for c in cands})
+    return kept, dropped, exa
+
+
+def test_a_story_with_many_copies_is_tried_on_at_most_three(offline, monkeypatch):
+    kept, dropped, exa = _run_many(monkeypatch, 20, {"keep": False, "reason": "unsupported"})
+    assert kept == [] and len(exa.reads) == fetch.MAX_COPIES_PER_STORY == 3
+    assert sum(1 for d in dropped if d["reason"].startswith("same_story_as")) == 17
+    assert any("copy limit reached" in d["reason"] for d in dropped)
+
+
+@pytest.mark.parametrize("reason", ["old_article", "no_date", "rejected", "", "Not Relevant (x)",
+                                    "not-relevant", " NOT_RELEVANT "])
+def test_these_rejections_stop_the_story_at_the_first_copy(offline, monkeypatch, reason):
+    kept, _dropped, exa = _run_many(monkeypatch, 5, {"keep": False, "reason": reason})
+    assert kept == [] and len(exa.reads) == 1
+
+
+def test_reason_code_is_normalised():
+    assert fetch.reason_code("Not Relevant (x)") == "not_relevant"
+    assert fetch.reason_code(" Wrong-Company ") == "wrong_company"
+    assert fetch.reason_code("") == ""
+
+
+def test_retried_backups_stay_one_story_and_skip_the_pre_check(offline, monkeypatch):
+    a, b, page = _copies()
+    c = _gn("c", HUB, "rnz.co.nz")
+    exa = _PagesExa({x["url"]: page for x in (b, c)})
+    calls = []
+    monkeypatch.setattr(fetch, "same_story_groups", lambda *_a: calls.append("group") or ([], {}))
+    gem = _FullCheckGemini(verdicts={x["url"]: {"event_date": "2026-11-20"} for x in (b, c)})
+    seen = []
+    real = gem.json
+    gem.json = lambda system, user: seen.append(fetch.PRECHECK_NOTE[:40] in system) or real(system, user)
+    got = fetch.retry_backups(gem, exa, ACC, [{"url": a["url"], "_backups": [b, c]}], CUTOFF, [])
+    assert [k["url"] for k in got] == [b["url"]] and not calls and not any(seen)
+    assert exa.reads == [b["url"]]          # one story: the second copy is a backup, not a second row
+
+
+def test_a_month_only_copy_without_a_publication_day_tries_the_next_copy(offline):
+    a, b, page = _copies()
+    a["published"] = ""          # this copy gives no day at all, the other outlet's does
+    exa = _PagesExa({a["url"]: page, b["url"]: page})
+    month = {"date_precision": "month", "stated_month": "2026-11", "date_stated": "November 2026",
+             "publication_date": ""}
+    _kept, dropped = _run([a, b], exa, {a["url"]: month})
+    assert exa.reads == [a["url"], b["url"]]
+    assert any(d["url"] == a["url"] and d["reason"].startswith("no_publication_day") for d in dropped)
+
+
+def test_old_event_with_a_colon_stops_the_story(offline, monkeypatch):
+    kept, _dropped, exa = _run_many(monkeypatch, 5, {"keep": False, "reason": "old_event: happened 2019"})
+    assert kept == [] and len(exa.reads) == 1
+    assert fetch.reason_code("old_event: happened 2019") == "old_event"
+    assert fetch.reason_code("Old event 2019") == "old_event"
+
+
+def test_log_reasons_at_the_copy_cap(offline, monkeypatch):
+    _kept, dropped, _exa = _run_many(monkeypatch, 6, {"keep": False, "reason": "unsupported"})
+    rest = [d["reason"] for d in dropped if d["reason"].startswith("same_story_as")]
+    assert len(rest) == 3 and all(r.endswith("not tried, copy limit reached") for r in rest)
+    _kept, dropped, _exa = _run_many(monkeypatch, 6, {"keep": False, "reason": "not_relevant"})
+    rest = [d["reason"] for d in dropped if d["reason"].startswith("same_story_as")]
+    assert len(rest) == 5 and all(r.endswith("rejected: not_relevant") for r in rest)
+
+
+def test_fallback_items_without_a_link_are_all_checked(tmp_path, monkeypatch):
+    # Final review of the fixes: the fallback dedupe keyed on the link, so
+    # every item without a grounded link after the first was lost.
+    items = [{"url": "", "title": "ANZ opens a new hub", "published": _days_ago(10)},
+             {"url": "", "title": "ANZ names a new CFO", "published": _days_ago(12)},
+             {"url": "", "title": "ANZ opens a new hub", "published": _days_ago(10)},
+             {"url": "https://c.com/1", "title": "ANZ signs a deal", "published": _days_ago(11)}]
+    seen, _state = _fetch_with_fallback(tmp_path, monkeypatch, [{**VALID, "event_url": "https://a.com/3"}], items)
+    assert sorted(seen["checked_titles"]) == ["ANZ names a new CFO", "ANZ opens a new hub", "ANZ signs a deal"]

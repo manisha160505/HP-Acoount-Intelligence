@@ -38,6 +38,7 @@
 #     LIVE_SIGNALS_REPORT_TO, SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_FROM
 #     LIVE_SIGNALS_WEBHOOK_URL                            instead of SMTP, if preferred
 #     LIVE_SIGNALS_LOAD_ARGS                              extra load arguments, e.g. --force
+#     LIVE_SIGNALS_FULL_YEAR_MONTHS                       e.g. "1 4 7 10": search the whole year in these months
 #     LIVE_SIGNALS_ACCEPT_FAILED=1                        close the month with accounts still failing
 #     LIVE_SIGNALS_ACCOUNTS="SLUG ..."                     with LIVE_SIGNALS_ROLLBACK: only these accounts
 
@@ -133,7 +134,17 @@ fi
 
 log "fetch -> $NAME"
 status=0
-in_backend /opt/live_signals/fetch_news.py --all --out "/runs/$NAME" ${RESUME[@]+"${RESUME[@]}"} || status=$?
+# LIVE_SIGNALS_FULL_YEAR_MONTHS="1 4 7 10" (optional): in these months every
+# account searches the whole year again, so a story that failed once (no text
+# yet, a date not confirmed) gets another chance. Off by default.
+FULL=()
+MONTHS_SET="${LIVE_SIGNALS_FULL_YEAR_MONTHS:-}"
+read -r -a MONTHS <<<"${MONTHS_SET//,/ }"
+for m in ${MONTHS[@]+"${MONTHS[@]}"}; do
+    [[ "$m" =~ ^0*([1-9]|1[0-2])$ ]] || { log "LIVE_SIGNALS_FULL_YEAR_MONTHS: '$m' is not a month (1-12)"; exit 1; }
+    [[ "$((10#$m))" == "$((10#$(date -u +%m)))" ]] && FULL=(--full-year)
+done
+in_backend /opt/live_signals/fetch_news.py --all --out "/runs/$NAME" ${RESUME[@]+"${RESUME[@]}"} ${FULL[@]+"${FULL[@]}"} || status=$?
 # 2 = some accounts failed; the others are still loaded. Anything else = the run itself broke.
 if [[ $status -ne 0 && $status -ne 2 ]]; then
     log "fetch broke (exit $status); nothing loaded"
