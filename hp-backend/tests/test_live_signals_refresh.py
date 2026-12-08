@@ -303,3 +303,124 @@ def test_a_report_that_could_not_be_sent_fails_the_job_but_not_the_run(tmp_path,
     monkeypatch.setenv("LIVE_SIGNALS_REPORT_TO", "a@example.com")
     monkeypatch.setattr(rpt.smtplib, "SMTP", refuse)
     assert rpt.send("s", "t") == "email failed: SMTPAuthenticationError"
+
+
+# --- report email in HTML (8 Dec 2026: the text table did not line up in Gmail) ------
+
+def _html_run(tmp_path, report, manifest, refresh):
+    run = tmp_path / "run_202612"
+    run.mkdir()
+    (run / "run_report.json").write_text(json.dumps(report))
+    (run / "load_manifest.json").write_text(json.dumps(manifest))
+    (run / "refresh_run.json").write_text(json.dumps(refresh))
+    return run
+
+
+def test_the_html_report_has_a_status_line_totals_and_one_row_per_account(tmp_path):
+    import report as rpt
+    run = _html_run(tmp_path, [{"account_slug": "DEPT_SA", "account_name": "Department for Education SA",
+                                "rows_written": 18, "kept_new": 19, "total_usd": 0.3016, "capped": "no",
+                                "history_from": "none (first run)",
+                                "topic_groups_still_empty": "corporate_finance, hp_print_collab"}],
+                    [{"account_slug": "DEPT_SA", "result": "loaded"}],
+                    {"status": "SUCCEEDED", "usage": {"model_calls": 26, "tokens": 65737}})
+    page = rpt.internal_report_html(run, False, 0)
+    assert "All good" in page and "Department for Education SA" in page
+    assert "USD 0.30" in page and "26 model calls, 65737 tokens" in page
+    assert "Corporate finance, HP print &amp; collaboration" in page
+    assert "Needs a look" not in page
+    # the text version is unchanged
+    text, failed = rpt.internal_report(run, False, 0)
+    assert not failed and text.startswith("Live Signals monthly refresh - run_202612")
+
+
+def test_the_html_report_flags_failures_and_escapes_what_it_shows(tmp_path):
+    import report as rpt
+    run = _html_run(tmp_path, [{"account_slug": "A", "account_name": "<b>A & Co</b>", "rows_written": 0,
+                                "kept_new": 0, "errors": 3, "error_samples": "exa: <HTTP 500>", "total_usd": 0.1}],
+                    [{"account_slug": "A", "result": "failed", "error": "upload"}], {"status": "FAILED"})
+    page = rpt.internal_report_html(run, False, 1)
+    assert "needs attention" in page and "Needs a look" in page and "FAILED" in page
+    assert "<b>A & Co</b>" not in page and "&lt;b&gt;A &amp; Co&lt;/b&gt;" in page
+    assert "&lt;HTTP 500&gt;" in page
+    assert "Dry run" in rpt.internal_report_html(run, True, 0)
+
+
+def test_the_report_email_carries_text_and_html(monkeypatch):
+    import report as rpt
+    sent = {}
+
+    class FakeSMTP:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def starttls(self):
+            pass
+
+        def login(self, *_a):
+            pass
+
+        def send_message(self, msg):
+            sent["msg"] = msg
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
+    monkeypatch.setenv("LIVE_SIGNALS_REPORT_TO", "a@example.com")
+    monkeypatch.delenv("SMTP_USER", raising=False)
+    monkeypatch.setattr(rpt.smtplib, "SMTP", FakeSMTP)
+    assert rpt.send("s", "plain text", "<html><body>table</body></html>") == "emailed to 1 recipient(s)"
+    msg = sent["msg"]
+    assert msg.is_multipart()
+    assert msg.get_body(("plain",)).get_content().strip() == "plain text"
+    assert "table" in msg.get_body(("html",)).get_content()
+    # without HTML it stays a plain text email
+    assert rpt.send("s", "only text") == "emailed to 1 recipient(s)" and not sent["msg"].is_multipart()
+
+
+def test_the_html_banner_follows_the_run_verdict_not_only_the_files(tmp_path):
+    # Review: "fetch broke" has no manifest and no load exit; the banner said All good.
+    import report as rpt
+    run = _html_run(tmp_path, [{"account_slug": "A", "rows_written": 5, "kept_new": 2, "total_usd": 0.2}],
+                    [], {})
+    broke = rpt.internal_report_html(run, False, None, True, "fetch broke (exit 1), nothing loaded")
+    assert "All good" not in broke and "needs attention" in broke and "fetch broke (exit 1)" in broke
+    # nothing loaded and no verdict given: not green either
+    assert "All good" not in rpt.internal_report_html(run, False, None)
+    # an empty report is never green
+    (tmp_path / "e").mkdir()
+    empty = _html_run(tmp_path / "e", [], [], {})
+    assert "All good" not in rpt.internal_report_html(empty, False, 0)
+    # a dry run that failed says so
+    assert "Dry run: needs attention" in rpt.internal_report_html(run, True, None, True)
+
+
+def test_the_html_report_for_220_accounts_stays_under_gmail_clipping(tmp_path):
+    import report as rpt
+    reports = [{"account_slug": "ACCOUNT_%03d_WITH_A_LONG_COMPANY_NAME_LIMITED" % i,
+                "account_name": "Account %03d With A Long Company Name Limited" % i,
+                "rows_written": 40, "kept_new": 6, "total_usd": 0.61, "capped": "no",
+                "history_from": "run_202611", "topic_groups_still_empty": "corporate_finance, leadership, hp_print_collab",
+                "error_samples": "exa: HTTP 500 " * 20 if i % 20 == 0 else ""} for i in range(220)]
+    run = _html_run(tmp_path, reports, [{"account_slug": r["account_slug"], "result": "loaded"} for r in reports],
+                    {"status": "SUCCEEDED"})
+    assert len(rpt.internal_report_html(run, False, 0).encode()) < 90_000
+
+
+def test_a_broken_html_report_still_sends_the_text(tmp_path, monkeypatch):
+    import report as rpt
+    got = {}
+    monkeypatch.setattr(rpt, "internal_report", lambda *_a: ("text", False))
+    monkeypatch.setattr(rpt, "client_summary", lambda *_a: "")
+
+    def boom(*_a, **_kw):
+        raise KeyError("x")
+    monkeypatch.setattr(rpt, "internal_report_html", boom)
+    monkeypatch.setattr(rpt, "send", lambda _subject, text, page="": got.update(text=text, page=page) or "emailed to 1 recipient(s)")
+    monkeypatch.setattr(sys, "argv", ["report.py", str(tmp_path), "--send", "--load-exit", "0"])
+    with pytest.raises(SystemExit) as e:
+        rpt.main()
+    assert e.value.code == 0 and got == {"text": "text", "page": ""}
