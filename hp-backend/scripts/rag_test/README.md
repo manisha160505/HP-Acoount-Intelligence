@@ -11,11 +11,13 @@ The code works and is tested (10 accounts), but it is not part of the app yet.
 The number of accounts is not the reason: more accounts are a `fetch`, `chunk`,
 `sync` with no code change. What is missing:
 
-1. **Not connected to the app.** No API endpoint and no My Accounts UI; it runs
-   only from these scripts.
-2. **Account access.** `access.allowed_account_ids(user, requested)` checks every
-   requested id with the dashboard's own rule and refuses the request if any is not
-   the user's; the endpoint must call it. The test page still lets you pick any account.
+1. **Connected to the app, switched off.** `POST /api/v1/portfolio-chat/ask` and the
+   "Ask across accounts" page (`/portfolio-chat`, a button on the Accounts page) run only
+   when `RAG_CHAT_ENABLED=1` and the collection settings are set; otherwise the button is
+   hidden and the endpoint answers 404.
+2. **Account access.** The endpoint checks every requested id with the dashboard's own
+   rule (`access.allowed_account_ids`) and refuses the request if any is not the user's.
+   The test page in this folder still lets you pick any account.
 3. **Automatic index updates.** The index changes only when `sync` is run; it
    should update when a dashboard is refreshed, in its own (not test) collection.
 4. **New packages.** `google-cloud-vectorsearch` and `google-genai` are added to

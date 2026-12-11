@@ -281,7 +281,8 @@ def test_an_uncited_conclusion_passes_only_when_its_names_and_figures_are_in_the
     ev = [_overview("ACME CORP - SG", "1", 70, play="Print Modernisation")]
     grounded = "So Print Modernisation is the play to lead with at Acme Corp, scoring 70."
     invented = "So lead with Fabrikam StoreBlock, which would save them 35 percent."
-    problems = answer.check(f"{grounded}\n{invented}", ev)["problems"]
+    cited = "Acme Corp has an urgency score of 70 [E1]."
+    problems = answer.check(f"{cited}\n{grounded}\n{invented}", ev)["problems"]
     assert problems == [("uncited, not in the evidence: Fabrikam, StoreBlock, 35", invented)]
 
 
@@ -361,3 +362,12 @@ def test_check_skips_table_headers_labelled_verbs_and_thai_years():
             "*   **Action:** Initiate discussions with Acme Corp about print.\n"
             "Acme Corp launched it on 17 September 2566 [E1].")
     assert answer.check(text, ev)["problems"] == []
+
+
+def test_an_answer_with_no_citations_at_all_is_retried_but_never_emptied(monkeypatch):
+    bare = ("| Account | Score |\n|---|---|\n| Acme Corp | 70 out of 100 |\n"
+            "Acme Corp has an urgency score of 70 today.")
+    assert (answer.NO_CITATIONS, "") in answer.check(bare, [_overview("ACME CORP - SG", "1", 70)])["problems"]
+    out, calls = _ask_with(monkeypatch, [bare, bare])
+    assert len(calls) == 2 and answer.NO_CITATIONS in calls[1]
+    assert out["raw_answer"] == bare and not out["repair"]["refused"]

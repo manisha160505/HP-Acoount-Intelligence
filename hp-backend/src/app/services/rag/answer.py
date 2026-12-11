@@ -619,6 +619,7 @@ def ask(question, account_ids, history=None, top_k=30, facts_for=None) -> dict:
         out.update(answer=FAILED_REPLY, raw_answer=FAILED_REPLY, keyword_query=kq,
                    search_ms=search_ms, error=type(exc).__name__)
         return out
+    problems = [p for p in problems if p[1]]   # nothing to drop for "no citations"
     if problems:
         answer = drop_sentences(answer, [sent for _, sent in problems])
         repair["dropped"] = problems
@@ -632,7 +633,8 @@ def ask(question, account_ids, history=None, top_k=30, facts_for=None) -> dict:
     shown, sources = with_sources(answer, ev)
     return {
         "question": question, "rewritten": rw, "keyword_query": kq,
-        "answer": shown, "raw_answer": answer, "evidence": ev, "sources": sources,
+        "answer": shown, "answer_text": renumber(answer, ev)[0], "raw_answer": answer,
+        "evidence": ev, "sources": sources, "focus": focus,
         "rewrite_ms": rewrite_ms, "search_ms": search_ms,
         "answer_ms": int((time.time() - t1) * 1000), "total_ms": int((time.time() - t0) * 1000),
         "tokens_in": tokens_in, "tokens_out": tokens_out,
@@ -640,19 +642,26 @@ def ask(question, account_ids, history=None, top_k=30, facts_for=None) -> dict:
     }
 
 
-def with_sources(answer, ev):
-    """Citations renumbered [1], [2] in order of first use, and a Sources list
-    naming each one's account, section and item (the dashboard link in the app)."""
+def renumber(answer, ev):
+    """Citations renumbered [1], [2] in order of first use, and the sources
+    they point at (account, section, item, page)."""
     order = []
     for n in _CITE.findall(answer):
         i = int(n)
         if 1 <= i <= len(ev) and i not in order:
             order.append(i)
     new_no = {old: k + 1 for k, old in enumerate(order)}
-    shown = _CITE.sub(lambda m: f"[{new_no[int(m[1])]}]" if int(m[1]) in new_no else "", answer)
-    shown = re.sub(r"(\[\d+\])(?:\1)+", r"\1", shown)
-    sources = [{"n": new_no[i], "account": ev[i - 1]["account_name"], "section": ev[i - 1]["section"],
+    text = _CITE.sub(lambda m: f"[{new_no[int(m[1])]}]" if int(m[1]) in new_no else "", answer)
+    text = re.sub(r"(\[\d+\])(?:\1)+", r"\1", text)
+    sources = [{"n": new_no[i], "account": ev[i - 1]["account_name"],
+                "account_id": ev[i - 1].get("account_id", ""), "section": ev[i - 1]["section"],
                 "item": ev[i - 1]["item"], "feature_key": ev[i - 1]["feature_key"]} for i in order]
+    return text, sources
+
+
+def with_sources(answer, ev):
+    """`renumber`, with the Sources list written under the text (the test kit)."""
+    shown, sources = renumber(answer, ev)
     if sources:
         shown = shown.rstrip() + "\n\n---\nSources\n" + "\n".join(
             f"{s['n']}. {s['account']} > {s['section']} > {s['item']}" for s in sources)
@@ -770,6 +779,9 @@ def ungrounded(sentence: str, evidence_text: str) -> list:
     return list(dict.fromkeys(missing))
 
 
+NO_CITATIONS = "no citations: cite every fact, including each table row"
+
+
 def blocking(result) -> list:
     """The problems that stop an answer as written (more than three citations
     is trimmed by cap_citations, so it does not)."""
@@ -781,7 +793,7 @@ def correction(previous: str, problems: list) -> str:
     """The retry note: the earlier answer and exactly what failed in it."""
     lines = ["YOUR PREVIOUS ANSWER (rejected):", previous, "",
              "These sentences failed the evidence check:"]
-    lines += [f"- {kind}: {sent[:300]}" for kind, sent in problems[:8]]
+    lines += [f"- {kind}: {sent[:300]}" if sent else f"- {kind}" for kind, sent in problems[:8]]
     lines += ["", "Write the complete answer again. Cite every fact with the [E#] it comes from; "
               "use only figures that are in the evidence you cite; cite an account's own "
               "evidence for a sentence about that account; never name a person, product or "
@@ -865,6 +877,10 @@ def check(answer, ev, question: str = ""):
             if _norm_num(n) not in flat:
                 problems.append(("figure not in cited evidence: " + n, s))
     problems += check_priorities(answer, ev)
+    if factual >= 2 and cited_sentences == 0:
+        # Every line may be true and still leave the seller nothing to check it
+        # against (a table of contacts with no sources). Retried, never dropped.
+        problems.append((NO_CITATIONS, ""))
     return {"factual_sentences": factual, "cited": cited_sentences, "problems": problems}
 
 
