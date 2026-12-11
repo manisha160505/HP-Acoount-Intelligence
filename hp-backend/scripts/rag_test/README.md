@@ -5,6 +5,24 @@ accounts' dashboards are cut into chunks, indexed in Vertex AI Vector Search
 2.0, and questions are answered from the chunks that a hybrid search returns.
 No endpoint or UI in the app yet; this folder runs it on a laptop.
 
+## Status: not ready to merge yet
+
+The code works and is tested (10 accounts), but it is not part of the app yet.
+The number of accounts is not the reason: more accounts are a `fetch`, `chunk`,
+`sync` with no code change. What is missing:
+
+1. **Not connected to the app.** No API endpoint and no My Accounts UI; it runs
+   only from these scripts.
+2. **Account access.** The app must limit each seller to the accounts they are
+   allowed to see. The test page lets you pick any account.
+3. **Automatic index updates.** The index changes only when `sync` is run; it
+   should update when a dashboard is refreshed, in its own (not test) collection.
+4. **New packages.** `google-cloud-vectorsearch` and `google-genai` are added to
+   `requirements.txt`, so the server would install them on its next deploy.
+
+Plan: review and approve this, then on the same branch add the endpoint (with
+the account access check) and the UI, and merge it as one working feature.
+
 The service code is in `src/app/services/rag/`:
 
 | File | What it does |
