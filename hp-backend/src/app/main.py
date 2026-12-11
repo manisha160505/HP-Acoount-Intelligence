@@ -165,7 +165,8 @@ app.add_middleware(
     # The frontend reads this off a failed response to show the id a user can
     # quote in a bug report. A cross-origin caller cannot see a header that is
     # not explicitly exposed, so without this it reads as undefined.
-    expose_headers=["X-Request-ID"],
+    # Content-Disposition carries an export's file name (GET /export).
+    expose_headers=["X-Request-ID", "Content-Disposition"],
 )
 
 # After the middleware stack is assembled: the instrumentor wraps the app as it

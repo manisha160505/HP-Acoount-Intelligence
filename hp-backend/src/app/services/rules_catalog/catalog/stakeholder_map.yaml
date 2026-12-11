@@ -1083,11 +1083,11 @@ rules:
   purpose: Sets what each contact card shows and which columns the CSV export carries.
   logic: 'Each card carries one badge: the seniority band. Influence type, priority, HP relevance, stakeholder
     score and the Priority Contact flag work in the background: they rank and select contacts for other
-    features and guide the opening angles. The CSV export columns are: full name, title, department, seniority band, email, email status,
-    phone, LinkedIn address, how to open, HP play focus and decision power.'
-  output: Card badges and CSV columns.
+    features and guide the opening angles. The contacts sheet of the Export (Excel or CSV) has these columns: full name, title, department, seniority band, email, email status,
+    phone, phone line type, LinkedIn address, how to open, HP play focus and decision power.'
+  output: Card badges and export columns.
   sources:
-  - hp-frontend/src/app/dashboard/page.tsx:handleExportCsv
+  - hp-backend/src/app/services/export/tables.py:contact_rows
   - hp-backend/src/app/services/extractors/stakeholder_map.py:extract_stakeholder_map
   doc_source: 'Client 27 Sep feedback 4.2 and 4.4 (tests/test_stakeholder_feedback.py:1-15): ''let''s
     drop the entire Entry Path tab altogether'''
