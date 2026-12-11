@@ -96,3 +96,22 @@ def accounts_in_chunks() -> dict:
     """account_id -> name for every account in chunks.jsonl."""
     return dict(sorted(((c["account_id"], c["account_name"]) for c in read_chunks()
                         if c.get("widget_key") == "account_overview"), key=lambda kv: kv[1]))
+
+
+_FACTS: dict = {}
+
+
+def facts_from_files(account_ids) -> dict:
+    """account_id -> facts (services/rag/facts.py), from the fetched dashboard
+    files: the test kit's stand-in for the app's widget store."""
+    import json
+
+    from app.services.rag import facts
+
+    if not _FACTS:
+        for f in sorted((data_dir() / "data").glob("*.json")):
+            doc = json.loads(f.read_text(encoding="utf-8"))
+            acc = doc["account"]
+            _FACTS[str(acc.get("id") or acc.get("_id"))] = facts.from_features(
+                acc["name"], doc["features"])
+    return {a: _FACTS[a] for a in account_ids if a in _FACTS}

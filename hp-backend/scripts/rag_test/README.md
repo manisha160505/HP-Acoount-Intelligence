@@ -13,8 +13,9 @@ The number of accounts is not the reason: more accounts are a `fetch`, `chunk`,
 
 1. **Not connected to the app.** No API endpoint and no My Accounts UI; it runs
    only from these scripts.
-2. **Account access.** The app must limit each seller to the accounts they are
-   allowed to see. The test page lets you pick any account.
+2. **Account access.** `access.allowed_account_ids(user, requested)` checks every
+   requested id with the dashboard's own rule and refuses the request if any is not
+   the user's; the endpoint must call it. The test page still lets you pick any account.
 3. **Automatic index updates.** The index changes only when `sync` is run; it
    should update when a dashboard is refreshed, in its own (not test) collection.
 4. **New packages.** `google-cloud-vectorsearch` and `google-genai` are added to
@@ -29,6 +30,8 @@ The service code is in `src/app/services/rag/`:
 |---|---|
 | `chunks.py` | Cuts one account's widgets into chunks: one per person, news signal, play, objection card, block of intent topics, or widget overview. Adds one **Account Overview** chunk per account (rankings, urgency, plays in dashboard order). Withholds an urgency score the dashboard does not publish. |
 | `store.py` | The Vertex collection: create, sync, delete; search = meaning search + keyword search, merged (RRF) and re-ranked (Vertex ranker), filtered to the selected accounts. |
+| `facts.py` | Per account: published urgency score (`urgency_of`), #1 play, its products and the category intent, read from the stored widgets (the test kit reads the fetched files). |
+| `access.py` | The accounts a question may search: the user's own, checked on the server. |
 | `answer.py` | The pipeline: rewrite (follow-ups, greetings, off-topic, account groups, search terms) -> search -> evidence -> Gemini answer with [E#] citations -> guards and checks -> Sources list. |
 
 How a question is answered:
@@ -41,14 +44,20 @@ How a question is answered:
    stakeholder maps; "all / every / across my accounts" questions also run a small search per
    account, so every account is represented.
 3. **Evidence**: the Account Overview of each selected account, plus two blocks computed in
-   code: a **Portfolio summary** (urgency ranking, average, #1 plays counted by product,
+   code: a **Portfolio summary** (built from `facts.py`, not from chunk text) (urgency ranking, average, #1 plays counted by product,
    category intent rankings; unscored accounts listed apart) and an **HP competitors** note
    when a selected account competes with HP.
 4. **Answer** (Gemini, temperature 0, at most 4,096 output tokens) with today's date, then:
    citations split and capped at 3, tables de-padded, a guard that removes any sentence giving
-   an unscored account an urgency score (with a note why), and the checker (uncited sentence, wrong account, figure
-   not in the evidence, priority or rank mismatch). If Gemini fails, the seller gets a "try a
-   narrower question" message, not an error.
+   an unscored account an urgency score (with a note why), and the checker: a cited figure not
+   in the cited evidence, a wrong account, a priority or rank mismatch, or an uncited sentence
+   naming something that is in no evidence (uncited conclusions are allowed).
+5. **Repair**: if the checker fails, one retry with the failing sentences named; sentences
+   still failing are dropped (with empty headings); if nothing factual is left, the answer is
+   refused. The result's `repair` records it. In tests about 6% of answers retried. If Gemini
+   fails, the seller gets a "try a narrower question" message, not an error.
+6. **Logging**: each question logs its category, the rewritten question and the accounts the
+   rewrite narrowed it to.
 
 ## Setup
 

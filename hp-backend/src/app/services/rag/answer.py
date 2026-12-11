@@ -16,6 +16,7 @@ Settings (environment): RAG_GCP_PROJECT (required), RAG_GEMINI_LOCATION
 (default gemini-2.5-flash).
 """
 
+import itertools
 import json
 import logging
 import os
@@ -28,7 +29,7 @@ from datetime import UTC, datetime
 from google import genai
 from google.genai import types
 
-from app.services.rag import store
+from app.services.rag import facts, store
 
 log = logging.getLogger(__name__)
 
@@ -234,6 +235,9 @@ UNCLEAR_REPLY = ("Sorry, I didn't catch that. Ask me about your selected account
 FAILED_REPLY = ("Sorry, I couldn't finish an answer to that. Please try again, or ask a narrower "
                 "question (for example one account or one topic).")
 CUT_NOTE = "\n\n(Answer shortened: it reached the length limit. Ask a narrower question for more.)"
+UNSUPPORTED_REPLY = ("I couldn't find a well-supported answer to that in the dashboard data. "
+                     "Try naming the account or the topic, for example \"What are Acme's "
+                     "latest signals?\"")
 CANNED = ("greeting", "assistant", "off_topic", "unclear")
 ASSISTANT_REPLY = ("I answer questions about the accounts you have selected, using only their "
                    "dashboard data: executive summary, live signals, intent, opportunity plays, "
@@ -368,61 +372,57 @@ def keyword_query(question: str, keywords, account_names_) -> str:
 
 # --- portfolio summary ---------------------------------------------------------------------
 
-_URGENCY = re.compile(r"^urgency score: (\d+) / 100", re.M)
-_PLAY1 = re.compile(r"^HP opportunity play #1: (.+)$", re.M)
-_INTENT = re.compile(r"^HP category intent: (.+?) = (\d+)/100", re.M)
-_PRODUCTS = re.compile(r"HP products: ([^)]+)\)")
-
-
-def portfolio(overviews_: list) -> dict | None:
-    """One evidence block computed from the selected accounts' overviews: the
-    accounts ranked by urgency score (unscored ones listed apart, never as
-    zero) and each account's #1 play. Ranking questions cite this order."""
-    if len(overviews_) < 2:  # a ranking needs two accounts
+def portfolio(facts_: list) -> dict | None:
+    """One evidence block computed from the selected accounts' widgets (see
+    facts.py): the accounts ranked by urgency score (unscored ones listed
+    apart, never as zero), the average, each account's #1 play, the #1 plays
+    counted by HP products, and each HP category's intent ranking. Ranking,
+    counting and maths questions cite this block."""
+    if len(facts_) < 2:  # a ranking needs two accounts
         return None
-    scored, unscored, plays, by_family, intent = [], [], [], {}, {}
-    for o in overviews_:
-        m = _URGENCY.search(o["text"])
-        if m:
-            scored.append((int(m.group(1)), o["account_name"]))
-        else:
-            unscored.append(o["account_name"])
-        for cat, val in _INTENT.findall(o["text"]):
-            intent.setdefault(cat, []).append((int(val), o["account_name"]))
-        p = _PLAY1.search(o["text"])
-        plays.append(f"{o['account_name']}: {p.group(1) if p else 'none listed'}")
-        fam = _PRODUCTS.search(p.group(1)) if p else None
-        by_family.setdefault(fam.group(1).strip() if fam else "none listed", []).append(
-            o["account_name"])
-    scored.sort(key=lambda x: -x[0])
-    lines = [f"Selected accounts: {len(overviews_)}",
+    n = len(facts_)
+    scored = sorted(((f["score"], f["account_name"]) for f in facts_ if f["score"] is not None),
+                    key=lambda x: -x[0])
+    lines = [f"Selected accounts: {n}",
              "Ranked by urgency score (highest first, scored accounts only):"]
     lines += [f"  {i + 1}. {name}: {score} / 100" for i, (score, name) in enumerate(scored)]
     if scored:
         avg = sum(x for x, _ in scored) / len(scored)
         lines.append(f"Average urgency score of the {len(scored)} scored accounts: {avg:.1f} / 100")
+    unscored_ = unscored(facts_)
     lines += [f"Not scored - score UNKNOWN, not low (data coverage below 60%); not part of the "
               f"ranking, and never a reason on its own to rank, drop or deprioritise the account: "
-              f"{'; '.join(unscored)}" if unscored else "Not scored: none"]
-    lines += ["#1 HP opportunity play of each account:", *[f"  {x}" for x in plays]]
-    n = len(overviews_)
+              f"{'; '.join(unscored_)}" if unscored_ else "Not scored: none"]
+    lines.append("#1 HP opportunity play of each account:")
+    by_family: dict = {}
+    for f in facts_:
+        play = f["play1"] or "none listed"
+        extra = "; ".join(x for x in (f"priority {f['play1_priority']}" if f["play1_priority"] else "",
+                                      f"HP products: {f['play1_products']}" if f["play1_products"] else "")
+                          if x)
+        lines.append(f"  {f['account_name']}: {play}" + (f" ({extra})" if extra else ""))
+        by_family.setdefault(f["play1_products"] or "none listed", []).append(f["account_name"])
     lines.append(f"#1 plays counted by HP products (of {n} accounts):")
     lines += [f"  {fam}: {len(accs)} of {n} ({round(100 * len(accs) / n)}%) - {'; '.join(accs)}"
               for fam, accs in sorted(by_family.items(), key=lambda kv: -len(kv[1]))]
+    intent: dict = {}
+    for f in facts_:
+        for cat, val in f["intent"].items():
+            intent.setdefault(cat, []).append((val, f["account_name"]))
     for cat, vals in intent.items():
         vals.sort(key=lambda x: -x[0])
         lines.append(f"HP category intent, {cat} (highest first): "
                      + "; ".join(f"{name} {v}/100" for v, name in vals))
     head = ("Account: Selected accounts | Section: Portfolio summary | "
-            "Item: computed from the Account Overviews")
+            "Item: computed from the dashboards")
     return {"chunk_id": "portfolio", "account_id": "", "account_name": "Selected accounts",
             "feature_key": "", "widget_key": "portfolio", "section": "Portfolio summary",
-            "item": "computed from the Account Overviews", "text": head + "\n" + "\n".join(lines)}
+            "item": "computed from the dashboards", "text": head + "\n" + "\n".join(lines)}
 
 
-def unscored(overviews_) -> list:
-    """Names of the accounts whose overview has no urgency score."""
-    return [o["account_name"] for o in overviews_ if not _URGENCY.search(o["text"])]
+def unscored(facts_) -> list:
+    """Names of the accounts with no published urgency score."""
+    return [f["account_name"] for f in facts_ if f["score"] is None]
 
 
 _GENERIC_WORDS = frozenset(("the", "group", "company", "limited", "ltd", "inc", "holdings",
@@ -532,7 +532,10 @@ def _canned(question, rw, t0, rewrite_ms) -> dict:
             "check": {"factual_sentences": 0, "cited": 0, "problems": []}}
 
 
-def ask(question, account_ids, history=None, top_k=30) -> dict:
+def ask(question, account_ids, history=None, top_k=30, facts_for=None) -> dict:
+    """Answer one question over the given accounts. `account_ids` must already
+    be the user's allowed accounts (access.allowed_account_ids). `facts_for`
+    maps account ids to their facts (facts.py); the app reads the widget store."""
     if not account_ids:   # never search the whole collection
         raise ValueError("select at least one account")
     t0 = time.time()
@@ -543,12 +546,18 @@ def ask(question, account_ids, history=None, top_k=30) -> dict:
         return _canned(question, rw, t0, rewrite_ms)
     focus = rw["account_ids"] or list(account_ids)
     q = rw["question"]
+    # If the rewrite narrows a question to the wrong accounts, the others are
+    # skipped with no sign in the answer: logged so it can be spotted.
+    log.info("rag question: category=%s focus=%d of %d accounts %s rewritten=%r",
+             rw["category"], len(focus), len(account_ids),
+             "(all)" if len(focus) == len(account_ids) else sorted(focus), q[:300])
     kq = keyword_query(q, rw["keywords"], names.values())
     people = bool(_PEOPLE_Q.search(q))
     broad = len(focus) >= 3 and bool(_BROAD_Q.search(q) or _BROAD_Q.search(question))
     with ThreadPoolExecutor(min(MAX_THREADS, 3 + (len(focus) if broad else 0))) as pool:
         f_main = pool.submit(store.search, q, focus, keywords=kq, top_k=top_k)
         f_over = pool.submit(store.overviews, focus)
+        f_facts = pool.submit(facts_for or (lambda ids: facts.from_widget_store(ids, names)), focus)
         # "Who" questions: a stakeholder-map search too, so contacts are found
         # even when other sections fill the main results.
         f_people = pool.submit(store.search, q, focus, keywords=kq, top_k=min(40, 6 * len(focus)),
@@ -559,6 +568,7 @@ def ask(question, account_ids, history=None, top_k=30) -> dict:
                               candidates=20) for a in focus] if broad else []
         rows, search_ms = f_main.result()
         fixed = f_over.result()
+        facts_by_id = f_facts.result()
         extra = f_people.result()[0] if f_people else []
         each = _interleave([f.result()[0] for f in f_each])
     seen = {r["chunk_id"] for r in rows}
@@ -568,29 +578,56 @@ def ask(question, account_ids, history=None, top_k=30) -> dict:
         seen = {r["chunk_id"] for r in each}
         rows = each + [r for r in rows if r["chunk_id"] not in seen]
     have = {r["chunk_id"] for r in fixed}
-    summary = portfolio(fixed)
+    focus_facts = [facts_by_id[a] for a in focus if a in facts_by_id]
+    summary = portfolio(focus_facts)
     rivals = competitor_note(names[a] for a in focus if a in names)
     ev = evidence([b for b in (summary, rivals) if b] + fixed
                   + [r for r in rows if r["chunk_id"] not in have])
     blocks = "\n\n".join(f"[E{i + 1}] {r['text']}" for i, r in enumerate(ev))
     t1 = time.time()
     today = datetime.now(UTC).date().isoformat()
+    prompt = (f"TODAY: {today}\n\n"
+              f"CONVERSATION SO FAR (to understand the question only; it is not evidence):\n"
+              f"{_history_text(history)}\n\nSELECTED ACCOUNTS: {'; '.join(names.values())}\n\n"
+              f"QUESTION: {q}\n\nEVIDENCE:\n{blocks}")
+    tokens_in = tokens_out = 0
+    repair = {"retried": False, "first_problems": [], "dropped": [], "refused": False}
+
+    def attempt(contents):
+        nonlocal tokens_in, tokens_out
+        text, usage, finish = generate(SYSTEM, contents, max_tokens=MAX_ANSWER_TOKENS,
+                                       thinking=thinking_budget())
+        tokens_in += getattr(usage, "prompt_token_count", 0) or 0
+        tokens_out += getattr(usage, "candidates_token_count", 0) or 0
+        text = guard_unscored(tidy_tables(cap_citations(split_citations(text))),
+                              unscored(focus_facts))
+        return text, finish
+
     try:
-        answer, usage, finish = generate(
-            SYSTEM,
-            f"TODAY: {today}\n\n"
-            f"CONVERSATION SO FAR (to understand the question only; it is not evidence):\n"
-            f"{_history_text(history)}\n\nSELECTED ACCOUNTS: {'; '.join(names.values())}\n\n"
-            f"QUESTION: {q}\n\nEVIDENCE:\n{blocks}", max_tokens=MAX_ANSWER_TOKENS,
-            thinking=thinking_budget())
+        answer, finish = attempt(prompt)
+        # No unchecked output reaches the seller: a failed check gets one retry
+        # with the problems named, then the sentences that still fail are
+        # dropped; with nothing factual left, the answer is refused.
+        problems = blocking(check(answer, ev, f"{question} {q}"))
+        if problems:
+            repair.update(retried=True, first_problems=problems)
+            answer, finish = attempt(prompt + "\n\n" + correction(answer, problems))
+            problems = blocking(check(answer, ev, f"{question} {q}"))
     except Exception as exc:
         log.warning("answer failed after retries: %s", type(exc).__name__)
         out = _canned(question, rw, t0, rewrite_ms)
         out.update(answer=FAILED_REPLY, raw_answer=FAILED_REPLY, keyword_query=kq,
                    search_ms=search_ms, error=type(exc).__name__)
         return out
-    answer = guard_unscored(tidy_tables(cap_citations(split_citations(answer))), unscored(fixed))
-    if "MAX_TOKENS" in finish:
+    if problems:
+        answer = drop_sentences(answer, [sent for _, sent in problems])
+        repair["dropped"] = problems
+        if check(answer, ev, f"{question} {q}")["factual_sentences"] == 0:
+            answer = UNSUPPORTED_REPLY
+            repair["refused"] = True
+        log.info("rag answer: %d sentence(s) dropped after the retry%s", len(problems),
+                 "; refused" if repair["refused"] else "")
+    if "MAX_TOKENS" in finish and not repair["refused"]:
         answer += CUT_NOTE
     shown, sources = with_sources(answer, ev)
     return {
@@ -598,9 +635,8 @@ def ask(question, account_ids, history=None, top_k=30) -> dict:
         "answer": shown, "raw_answer": answer, "evidence": ev, "sources": sources,
         "rewrite_ms": rewrite_ms, "search_ms": search_ms,
         "answer_ms": int((time.time() - t1) * 1000), "total_ms": int((time.time() - t0) * 1000),
-        "tokens_in": getattr(usage, "prompt_token_count", 0) or 0,
-        "tokens_out": getattr(usage, "candidates_token_count", 0) or 0,
-        "check": check(answer, ev),
+        "tokens_in": tokens_in, "tokens_out": tokens_out,
+        "check": check(answer, ev, f"{question} {q}"), "repair": repair,
     }
 
 
@@ -662,7 +698,22 @@ _NUM = re.compile(r"\d[\d,]*(?:\.\d+)?")
 
 
 def _norm_num(s):
-    return s.replace(",", "").rstrip(".")
+    """'1,000' -> '1000'; '95.0' -> '95' (the evidence writes whole numbers both ways)."""
+    s = s.replace(",", "").rstrip(".")
+    return re.sub(r"(?<=\d)\.0+(?!\d)", "", s)
+
+
+_MONTHS = "jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec"
+_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}(?:T[\d:.]+)?\b"
+                   rf"|\b(?:{_MONTHS})[a-z]*\.?\s+\d{{1,2}}(?:st|nd|rd|th)?\b"
+                   rf"|\b\d{{1,2}}(?:st|nd|rd|th)?\s+(?:{_MONTHS})[a-z]*\b", re.I)
+
+
+def _figures(text: str) -> list:
+    """The numbers in a text worth checking: not dates or years, which are
+    written many ways (2026-08-30, 30 August 2026)."""
+    return [n for n in _NUM.findall(_DATE.sub(" ", text))
+            if not _YEAR.fullmatch(_norm_num(n)) and len(_norm_num(n)) >= 2]
 
 
 _LABEL = re.compile(r"^[\s*_#>-]*(\*\*[^*]{1,80}\*\*|[A-Z][^.!?]{0,80}):?\s*(\*\*)?\s*$")
@@ -674,7 +725,93 @@ def account_words(name: str) -> str:
     return re.sub(r"\s+", " ", _SUFFIX.sub("", name)).strip(" ,.-").lower()
 
 
-def check(answer, ev):
+# Capitalised words that are not names (sentence starts, headings, common words).
+_NOT_NAMES = frozenset((  # noqa: SIM905 - a word list reads better as text
+    # sentence words that start a sentence or heading capitalised
+    "the this that these those their there they them then than thus his her its our your you "
+    "we it if in on at as by for from with without within into onto over under after before "
+    "during while when where which who whom whose what why how and but or nor so yet also both "
+    "either each every all any some most more many much few one two three first second third "
+    "next last based however therefore overall instead because although though since until "
+    "unless consider focus lead start use offer position highlight leverage engage propose "
+    "prioritise prioritize target emphasise emphasize explore discuss address build approach "
+    "present show recommendation recommendations summary key steps step action actions note "
+    "account accounts play plays priority priorities urgency score scores signal signals yes "
+    "no not none "
+    # dates
+    "january february march april may june july august september october november december "
+    "monday tuesday wednesday thursday friday saturday sunday today yesterday"
+).split())
+_YEAR = re.compile(r"(19|20|25)\d\d")   # 25xx: the Thai Buddhist calendar
+_NAME = re.compile(r"\b[A-Z][A-Za-z0-9&'.-]{2,}\b")
+
+
+def _evidence_text(ev) -> str:
+    return _norm_num(" ".join(r["text"] for r in ev)).lower()
+
+
+def ungrounded(sentence: str, evidence_text: str) -> list:
+    """The names and figures in a sentence that appear nowhere in the evidence."""
+    missing = []
+    # A leading bold label ("* **Action:** Initiate ...") is structure, not a fact.
+    sentence = re.sub(r"^[\W_]*\*\*[^*]{1,60}\*\*:?", "", sentence)
+    words = _NAME.findall(sentence)
+    first = re.match(r"\W*([A-Za-z0-9&'.-]+)", sentence)
+    for w in words:
+        w2 = re.sub(r"'s$", "", w.strip(".'-"))
+        if (first and w == first.group(1)) or w2.lower() in _NOT_NAMES or len(w2) < 3:
+            continue
+        low = w2.lower()
+        if low not in evidence_text and low.rstrip("s") not in evidence_text:
+            missing.append(w2)
+    for n in _figures(sentence):
+        if _norm_num(n) not in evidence_text:
+            missing.append(n)
+    return list(dict.fromkeys(missing))
+
+
+def blocking(result) -> list:
+    """The problems that stop an answer as written (more than three citations
+    is trimmed by cap_citations, so it does not)."""
+    return [(kind, sent) for kind, sent in result["problems"]
+            if not kind.startswith("more than 3 citations")]
+
+
+def correction(previous: str, problems: list) -> str:
+    """The retry note: the earlier answer and exactly what failed in it."""
+    lines = ["YOUR PREVIOUS ANSWER (rejected):", previous, "",
+             "These sentences failed the evidence check:"]
+    lines += [f"- {kind}: {sent[:300]}" for kind, sent in problems[:8]]
+    lines += ["", "Write the complete answer again. Cite every fact with the [E#] it comes from; "
+              "use only figures that are in the evidence you cite; cite an account's own "
+              "evidence for a sentence about that account; never name a person, product or "
+              "figure the evidence does not contain. Drop anything you cannot support."]
+    return "\n".join(lines)
+
+
+def drop_sentences(answer: str, sentences: list) -> str:
+    """The answer without the given sentences, and without bullets or headings
+    left with nothing under them."""
+    for sent in sentences:
+        answer = answer.replace(sent, "")
+    lines = [ln for ln in answer.split("\n") if not re.fullmatch(r"\s*([*-]|\d+\.)\s*", ln)]
+    out = []
+    for i, ln in enumerate(lines):
+        bare = ln.strip()
+        heading = bare.startswith("#") or (bare.endswith(":") and len(bare) < 80) or \
+            bool(re.fullmatch(r"\*\*[^*]+\*\*:?", bare))
+        if heading:
+            following = next((x.strip() for x in lines[i + 1:] if x.strip()), "")
+            nxt_is_heading = following.startswith("#") or bool(
+                re.fullmatch(r"\*\*[^*]+\*\*:?", following)) or (
+                following.endswith(":") and len(following) < 80)
+            if not following or nxt_is_heading:
+                continue
+        out.append(ln)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+
+
+def check(answer, ev, question: str = ""):
     """Deterministic checks on the answer's citations.
 
     Skipped: headings, bold labels and lines ending in ":" (structure, not
@@ -683,6 +820,12 @@ def check(answer, ev):
     that names one account but cites only another account's evidence; a figure
     that is in none of the cited evidence."""
     problems, cited_sentences, factual = [], 0, 0
+    # The seller's own words count as known: "they're moving to Lenovo" lets
+    # the answer say Lenovo.
+    every = _evidence_text(ev) + " " + question.lower()
+    lines = answer.split("\n")
+    headers = {ln.strip() for ln, nxt in itertools.pairwise(lines)
+               if ln.strip().startswith("|") and re.fullmatch(r"\s*\|[\s:|-]+\|?\s*", nxt)}
     names = {r["account_name"]: account_words(r["account_name"]) for r in ev
              if r.get("widget_key") not in SUMMARY_BLOCKS}
     for sent in re.split(r"(?<=[.!?])\s+(?=[A-Z*])|\n+", answer):
@@ -693,28 +836,34 @@ def check(answer, ev):
             continue
         if "not found in the data" in s.lower():
             continue
+        if bare.startswith("|") and not _CITE.search(s) and s in headers:
+            continue          # a table's header row
         ids = [int(x) for x in _CITE.findall(s)]
         factual += 1
         if not ids:
-            problems.append(("uncited", s[:120]))
+            # A conclusion or recommendation needs no citation, but every name
+            # and figure in it must be in the evidence.
+            missing = ungrounded(bare, every)
+            if missing:
+                problems.append(("uncited, not in the evidence: " + ", ".join(missing[:4]), s))
             continue
         cited_sentences += 1
         if any(i < 1 or i > len(ev) for i in ids):
-            problems.append(("unknown citation", s[:120]))
+            problems.append(("unknown citation", s))
             continue
         if len(set(ids)) > 3:
-            problems.append(("more than 3 citations", s[:120]))
+            problems.append(("more than 3 citations", s))
         cited = [ev[i - 1] for i in ids]
         low = bare.lower()
         named = [n for n, w in names.items() if w and w in low]
         covers = {c["account_name"] for c in cited} | (
             set(names) if any(c.get("widget_key") in SUMMARY_BLOCKS for c in cited) else set())
         if len(names) > 1 and len(named) == 1 and named[0] not in covers:
-            problems.append(("account mismatch", s[:120]))
-        flat = _norm_num(" ".join(c["text"] for c in cited).replace(",", ""))
-        for n in _NUM.findall(bare):
-            if len(_norm_num(n)) >= 2 and _norm_num(n) not in flat:
-                problems.append(("figure not in cited evidence: " + n, s[:120]))
+            problems.append(("account mismatch", s))
+        flat = _norm_num(" ".join(c["text"] for c in cited))
+        for n in _figures(bare):
+            if _norm_num(n) not in flat:
+                problems.append(("figure not in cited evidence: " + n, s))
     problems += check_priorities(answer, ev)
     return {"factual_sentences": factual, "cited": cited_sentences, "problems": problems}
 
@@ -727,24 +876,31 @@ _PRIORITY = re.compile(r"\b(critical|high|medium|low)(?=[- ]priority\b)|"
 
 
 def check_priorities(answer, ev):
-    """A sentence that names a play and gives it a different priority (or rank
-    number) from the Account Overview's list."""
-    plays = []
+    """A sentence that names a play and gives it a priority (or rank number)
+    that none of the named accounts' Account Overviews gives it. A play title
+    shared by two accounts is checked against the accounts the sentence names
+    (all of them when it names none)."""
+    plays: dict = {}
     for r in ev:
         if r.get("widget_key") == "account_overview":
             for m in _PLAY_LINE.finditer(r["text"]):
-                plays.append((m.group(2).strip().lower(), m.group(3).lower(), m.group(1), r["account_name"]))
+                plays.setdefault(m.group(2).strip().lower(), []).append(
+                    (m.group(3).lower(), m.group(1), r["account_name"]))
     out = []
     for sent in re.split(r"(?<=[.!?])\s+|\n+", answer):
         low = sent.lower()
-        named = [pl for pl in plays if pl[0][:40] in low]
-        if len({pl[0] for pl in named}) != 1:   # two plays in one sentence: can't tell which word is whose
+        named = [t for t in plays if t[:40] in low]
+        if len(named) != 1:   # two plays in one sentence: can't tell which word is whose
             continue
-        for name, prio, rank, _acc in named:
-            said = {w.lower() for m in _PRIORITY.findall(sent) for w in m if w}
-            if said and prio not in said and said & {"critical", "high", "medium", "low"}:
-                out.append((f"priority mismatch: {name[:40]} is {prio}", sent.strip()[:120]))
-            for n in re.findall(r"#\s?(\d+)", sent):
-                if n != rank and re.search(r"play\s*#\s?%s" % n, low):
-                    out.append((f"rank mismatch: {name[:40]} is #{rank}", sent.strip()[:120]))
+        title = named[0]
+        entries = plays[title]
+        mine = [e for e in entries if account_words(e[2]) and account_words(e[2]) in low] or entries
+        said = {w.lower() for m in _PRIORITY.findall(sent) for w in m if w}
+        if said and not said & {e[0] for e in mine}:
+            out.append((f"priority mismatch: {title[:40]} is "
+                        f"{'/'.join(sorted({e[0] for e in mine}))}", sent.strip()))
+        for n in re.findall(r"#\s?(\d+)", sent):
+            if n not in {e[1] for e in mine} and re.search(r"play\s*#\s?%s" % n, low):
+                out.append((f"rank mismatch: {title[:40]} is "
+                            f"#{'/'.join(sorted({e[1] for e in mine}))}", sent.strip()))
     return out

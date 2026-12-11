@@ -120,7 +120,7 @@ def cmd_ask(args):
 
     if not args:
         sys.exit('ask "question" [account name part ...]')
-    r = answer.ask(args[0], _pick(args[1:]))
+    r = answer.ask(args[0], _pick(args[1:]), facts_for=rc.facts_from_files)
     print("searched as:", r["rewritten"]["question"])
     print("keyword query:", r["keyword_query"])
     print()

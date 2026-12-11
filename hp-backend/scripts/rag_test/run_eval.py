@@ -64,8 +64,12 @@ def baseline(s, aid, question):
                timeout=300)
     data = rc.unwrap(r) if r.status_code == 200 else {}
     text = data.get("answer") if isinstance(data, dict) else None
+    gen = (data.get("generation") or {}) if isinstance(data, dict) else {}
     return {"status": r.status_code, "ms": int((time.time() - t0) * 1000),
-            "text": text if isinstance(text, str) else json.dumps(data, ensure_ascii=False)[:4000]}
+            "text": text if isinstance(text, str) else json.dumps(data, ensure_ascii=False)[:4000],
+            "available": data.get("available") if isinstance(data, dict) else None,
+            "tokens": gen.get("tokens") or {}, "attempts": len(gen.get("attempts") or []),
+            "segments_dropped": gen.get("segments_dropped", 0)}
 
 
 def main():
@@ -84,7 +88,7 @@ def main():
         ids = list(acc.values()) if q["accounts"] == ["ALL"] else [acc[k] for k in q["accounts"]]
         t0 = time.time()
         try:
-            rag = answer.ask(q["q"], ids, history=q.get("history"))
+            rag = answer.ask(q["q"], ids, history=q.get("history"), facts_for=rc.facts_from_files)
         except Exception as exc:
             ms = int((time.time() - t0) * 1000)
             print(f'{q["id"]:5} {q.get("type", ""):14} ERROR {type(exc).__name__} after {ms} ms',
@@ -100,7 +104,7 @@ def main():
                        "ms": {k: rag[k] for k in ("rewrite_ms", "search_ms", "answer_ms",
                                                   "total_ms")},
                        "tokens": [rag["tokens_in"], rag["tokens_out"]],
-                       "check": rag["check"]["problems"],
+                       "check": rag["check"]["problems"], "repair": rag.get("repair"),
                        "evidence": [f'{e["account_name"][:14]} | {e["section"][:45]} | '
                                     f'{e["item"][:60]}' for e in rag["evidence"]],
                        "score": score(q, rag["answer"], rag, acc)}}

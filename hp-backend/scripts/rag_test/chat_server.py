@@ -106,7 +106,8 @@ class H(BaseHTTPRequestHandler):
         try:
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
             ids = [i for i in body.get("account_ids") or [] if i in ACCOUNTS]
-            r = rag_answer.ask(str(body.get("question", ""))[:2000], ids, history=body.get("history") or [])
+            r = rag_answer.ask(str(body.get("question", ""))[:2000], ids, history=body.get("history") or [],
+                               facts_for=rc.facts_from_files)
             out = {k: r.get(k) for k in ("answer", "raw_answer", "rewritten", "keyword_query", "sources", "check", "total_ms",
                                          "rewrite_ms", "search_ms", "answer_ms", "tokens_in", "tokens_out")}
             out["usd"] = usd(r)

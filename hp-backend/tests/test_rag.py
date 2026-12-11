@@ -6,7 +6,7 @@ import pytest
 pytest.importorskip("google.genai")
 pytest.importorskip("google.cloud.vectorsearch_v1beta")
 
-from app.services.rag import answer, chunks, store
+from app.services.rag import answer, chunks, facts, store
 
 
 def _w(key, data, name=None):
@@ -123,15 +123,23 @@ def _overview(name, aid, score=None, play="Print"):
     return chunks.digest_chunk(acc, feats) | {"account_id": aid}
 
 
+def _facts(name, aid, score=None, play="Print", intent=None):
+    _acc, feats = _account(name, aid, score or 0, publishable=score is not None)
+    feats["solution_narrative_opportunity_map"][0]["data"]["opportunity_plays"][0]["title"] = play
+    f = facts.from_features(name, feats)
+    f["intent"] = intent or {}
+    return f
+
+
 def test_portfolio_ranks_scored_accounts_and_lists_unscored_apart():
-    p = answer.portfolio([_overview("LOW - SG", "1", 56), _overview("NONE - JP", "2"),
-                          _overview("HIGH - AU", "3", 69, play="PCs")])
+    p = answer.portfolio([_facts("LOW - SG", "1", 56), _facts("NONE - JP", "2"),
+                          _facts("HIGH - AU", "3", 69, play="PCs")])
     text = p["text"]
     assert text.index("1. HIGH - AU: 69 / 100") < text.index("2. LOW - SG: 56 / 100")
     assert "Not scored - score UNKNOWN, not low" in text and "NONE - JP" in text
     assert "NONE - JP: 0" not in text
     assert "HIGH - AU: PCs (priority Critical" in text
-    assert answer.portfolio([_overview("ONE - SG", "1", 50)]) is None
+    assert answer.portfolio([_facts("ONE - SG", "1", 50)]) is None
 
 
 def test_check_flags_wrong_account_figures_and_priorities():
@@ -150,7 +158,8 @@ def test_check_flags_wrong_account_figures_and_priorities():
 
 def test_check_skips_structure_and_accepts_the_portfolio_for_any_account():
     ev = [_overview("ACME CORP - SG", "1", 70), _overview("BETA LTD - AU", "2", 60)]
-    ev.insert(0, answer.portfolio(ev))
+    ev.insert(0, answer.portfolio([_facts("ACME CORP - SG", "1", 70),
+                                   _facts("BETA LTD - AU", "2", 60)]))
     problems = answer.check("### ACME CORP\n**Why:**\nBeta Ltd ranks second at 60 [E1].",
                             ev)["problems"]
     assert problems == []
@@ -164,9 +173,9 @@ def test_priority_check_ignores_ordinary_words_and_two_play_sentences():
 
 
 def test_portfolio_counts_number_one_plays_by_hp_products():
-    text = answer.portfolio([_overview("A - SG", "1", 60, play="P1"),
-                             _overview("B - AU", "2", 50, play="P2"),
-                             _overview("C - JP", "3")])["text"]
+    text = answer.portfolio([_facts("A - SG", "1", 60, play="P1"),
+                             _facts("B - AU", "2", 50, play="P2"),
+                             _facts("C - JP", "3")])["text"]
     assert "#1 plays counted by HP products (of 3 accounts):" in text
     assert "HP Enterprise Print / MPS: 3 of 3 (100%)" in text
 
@@ -188,9 +197,8 @@ def test_interleave_takes_one_from_each_list_in_turn():
 
 
 def test_portfolio_ranks_category_intent():
-    a, b = _overview("A - SG", "1", 60), _overview("B - AU", "2", 50)
-    a["text"] += "\nHP category intent: 3D = 40/100 (Awareness, trend Stable)"
-    b["text"] += "\nHP category intent: 3D = 43/100 (Awareness, trend Increasing)"
+    a = _facts("A - SG", "1", 60, intent={"3D": 40})
+    b = _facts("B - AU", "2", 50, intent={"3D": 43})
     assert "HP category intent, 3D (highest first): B - AU 43/100; A - SG 40/100" in \
         answer.portfolio([a, b])["text"]
 
@@ -203,8 +211,8 @@ def test_competitor_note_names_competing_accounts_only():
 
 
 def test_portfolio_gives_the_average_of_scored_accounts():
-    text = answer.portfolio([_overview("A - SG", "1", 60), _overview("B - AU", "2", 55),
-                             _overview("C - JP", "3")])["text"]
+    text = answer.portfolio([_facts("A - SG", "1", 60), _facts("B - AU", "2", 55),
+                             _facts("C - JP", "3")])["text"]
     assert "Average urgency score of the 2 scored accounts: 57.5 / 100" in text
 
 
@@ -256,3 +264,100 @@ def test_rewrite_survives_an_unexpected_reply(monkeypatch):
 def test_guard_ignores_citation_numbers():
     text = "ACME has no urgency score [1]. Its urgency score is Not scored [E2]."
     assert answer.guard_unscored(text, ["ACME HOLDINGS LIMITED - NZ"]) == text
+
+
+# --- facts, the evidence check and the repair loop ------------------------------------------
+
+def test_facts_read_the_widgets_and_never_a_withheld_score():
+    _acc, feats = _account("ACME CORP - SG", "a1", 70)
+    f = facts.from_features("ACME CORP - SG", feats)
+    assert f["score"] == 70 and f["play1"] == "Print Modernisation"
+    assert f["play1_products"] == "HP Enterprise Print / MPS"
+    _acc, feats = _account("NONE - JP", "a2", publishable=False)
+    assert facts.from_features("NONE - JP", feats)["score"] is None     # withheld 44 not read
+
+
+def test_an_uncited_conclusion_passes_only_when_its_names_and_figures_are_in_the_evidence():
+    ev = [_overview("ACME CORP - SG", "1", 70, play="Print Modernisation")]
+    grounded = "So Print Modernisation is the play to lead with at Acme Corp, scoring 70."
+    invented = "So lead with Fabrikam StoreBlock, which would save them 35 percent."
+    problems = answer.check(f"{grounded}\n{invented}", ev)["problems"]
+    assert problems == [("uncited, not in the evidence: Fabrikam, StoreBlock, 35", invented)]
+
+
+def test_drop_sentences_removes_empty_bullets_and_headings():
+    text = ("**Why Acme:**\n* Acme grew 70 percent [E1].\n\n**Risks:**\n* Bad one.\n"
+            "**Next:**\n* Closing line stays [E1].")
+    out = answer.drop_sentences(text, ["Bad one."])
+    assert out == ("**Why Acme:**\n* Acme grew 70 percent [E1].\n\n"
+                   "**Next:**\n* Closing line stays [E1].")
+
+
+def test_blocking_ignores_only_the_citation_count():
+    result = {"problems": [("more than 3 citations", "a"), ("account mismatch", "b")]}
+    assert answer.blocking(result) == [("account mismatch", "b")]
+    note = answer.correction("old answer", [("account mismatch", "b")])
+    assert "old answer" in note and "- account mismatch: b" in note
+
+
+def _ask_with(monkeypatch, replies):
+    """ask() with the cloud calls stubbed: one account, fixed evidence, and
+    Gemini answering from `replies` in turn."""
+    ev = [_overview("ACME CORP - SG", "1", 70)]
+    monkeypatch.setattr(answer, "account_names", lambda _ids: {"1": "ACME CORP - SG"})
+    monkeypatch.setattr(answer, "rewrite", lambda *_a, **_k: {
+        "category": "question", "question": "q?", "account_ids": [], "keywords": []})
+    monkeypatch.setattr(answer.store, "search", lambda *_a, **_k: ([], 5))
+    monkeypatch.setattr(answer.store, "overviews", lambda _ids: ev)
+    calls = []
+
+    def fake_generate(system, contents, **k):
+        calls.append(contents)
+        return replies[len(calls) - 1], None, "STOP"
+    monkeypatch.setattr(answer, "generate", fake_generate)
+    out = answer.ask("q?", ["1"], facts_for=lambda _ids: {"1": _facts("ACME CORP - SG", "1", 70)})
+    return out, calls
+
+
+def test_a_failed_check_is_retried_with_the_problems_named(monkeypatch):
+    bad = "Acme Corp has an urgency score of 75 [E1]."
+    good = "Acme Corp has an urgency score of 70 [E1]."
+    out, calls = _ask_with(monkeypatch, [bad, good])
+    assert len(calls) == 2 and "figure not in cited evidence: 75" in calls[1]
+    assert out["raw_answer"] == good and out["repair"]["retried"]
+    assert out["repair"]["dropped"] == []
+
+
+def test_sentences_still_failing_after_the_retry_are_dropped_or_the_answer_refused(monkeypatch):
+    mixed = "Acme Corp has an urgency score of 70 [E1].\nAcme Corp grew 75 percent [E1]."
+    out, _ = _ask_with(monkeypatch, [mixed, mixed])
+    assert out["raw_answer"] == "Acme Corp has an urgency score of 70 [E1]."
+    out, _ = _ask_with(monkeypatch, ["Acme Corp grew 75 percent [E1]."] * 2)
+    assert out["raw_answer"] == answer.UNSUPPORTED_REPLY and out["repair"]["refused"]
+
+
+def test_check_does_not_flag_dates_possessives_or_the_sellers_own_words():
+    ev = [_overview("ACME CORP - SG", "1", 70), _overview("BETA LTD - AU", "2", 60)]
+    text = ("A signal from 2026-06-26 says Acme opened a hub, announced on June 26th, 2026 [E1].\n"
+            "Acme Corp scores 70.0 against BETA LTD - AU's 60 [E1][E2].\n"
+            "If they move to Lenovo, lead with the 70 score at Acme Corp.")
+    assert answer.check(text, ev, "They say they're moving laptops to Lenovo")["problems"] == []
+
+
+def test_priority_check_uses_the_named_accounts_play_when_two_share_a_title():
+    a = _overview("ACME CORP - SG", "1", 70, play="Print Modernisation")
+    b = _overview("BETA LTD - AU", "2", 60, play="Print Modernisation")
+    b["text"] = b["text"].replace("(priority Critical", "(priority High")
+    ok = "Print Modernisation is a High priority for Beta Ltd [E2]."
+    wrong = "Print Modernisation is a Low priority for Beta Ltd [E2]."
+    assert answer.check_priorities(ok, [a, b]) == []
+    assert answer.check_priorities(wrong, [a, b])[0][0] == "priority mismatch: print modernisation is high"
+
+
+def test_check_skips_table_headers_labelled_verbs_and_thai_years():
+    ev = [_overview("ACME CORP - SG", "1", 70)]
+    text = ("| Rank | Account | #1 Play (Workstation-related) | Logic |\n|---|---|---|---|\n"
+            "| 1 | Acme Corp | Print [E1] | 70 [E1] |\n"
+            "*   **Action:** Initiate discussions with Acme Corp about print.\n"
+            "Acme Corp launched it on 17 September 2566 [E1].")
+    assert answer.check(text, ev)["problems"] == []
