@@ -12,7 +12,7 @@ import api, { API_URL, postStream } from '@/services/api';
 import { CompanyAccount } from '@/types/account';
 import { NORTHSTAR_SIDEBAR_GROUPS } from '@/lib/features';
 import { activeAccountFrom, dashboardHref } from '@/lib/accountSelection';
-import { EmailTag, PhoneTag, emailTag, phoneTag } from '@/components/stakeholder/ContactTags';
+import { EmailTag, PhoneTag } from '@/components/stakeholder/ContactTags';
 import { displayCase, displayPlace, fmtDate as formatDate } from '@/lib/format';
 import { track, stopFeatureTime } from '@/lib/track';
 import { MyActivityPanel } from '@/components/analytics/MyActivityPanel';
@@ -21,6 +21,7 @@ import { CHAT_TIPS, MY_ACTIVITY_CARD } from '@/lib/tourContent';
 import { evaluatorFailureText } from '@/lib/uiCopy';
 import { CountUpText, ScoreRing, growDelay, useParallax } from '@/components/common/motion';
 import { Activity as ActivityIcon } from 'lucide-react';
+import { ExportButton } from '@/components/common/ExportButton';
 import { 
   WidgetResponse, 
   WidgetClassification,
@@ -74,7 +75,6 @@ import {
   Flame,
   Zap,
   Target,
-  FileSpreadsheet,
   ExternalLink,
   X,
   ChevronRight,
@@ -1439,6 +1439,17 @@ export default function UserDashboardPage() {
               <span title={`Data as of: ${DATA_AS_OF_LABEL}`} className="text-[10px] font-mono text-slate-500 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 whitespace-nowrap">
                 <span className="hidden lg:inline">Data as of: </span>{DATA_AS_OF_LABEL}
               </span>
+            )}
+
+            {/* Download this page, every page of this account, or (on the
+                Executive Dashboard) every account, as Excel or CSV. */}
+            {selectedAccount && (
+              <ExportButton
+                accountId={selectedAccount.id}
+                accountName={selectedAccount.name}
+                featureKey={activeFeatureKey}
+                featureLabel={activeFeatureDef?.label ?? 'This page'}
+              />
             )}
 
             {/* The tour of the feature on screen. The whole tour runs once, on
@@ -4574,33 +4585,12 @@ export default function UserDashboardPage() {
                   };
 
 
-                  const handleExportCsv = () => {
-                    // No influence, priority, HP relevance, composite score or
-                    // priority flag: a sheet the client forwards must not carry
-                    // the numbers we agreed on 27 Sep not to stand behind. Nor the
-                    // data tool a contact came from (refinements, 6 Oct).
-                    const cols = ['full_name', 'title', 'normalized_department', 'seniority_band',
-                      'email', 'email_status', 'phone', 'phone_line_type', 'linkedin_url'];
-                    const esc = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`;
-                    // The tags as shown on screen, blanks included.
-                    const cell = (c: any, k: string) => (
-                      k === 'email_status' ? emailTag(c.email, c.email_status)
-                        : k === 'phone_line_type' ? phoneTag(c.phone, c.phone_line_type)
-                          : c[k]);
-                    const rows = filteredContacts.map((c: any) => {
-                      const tp = talkingPointFor(c);
-                      return [...cols.map(k => esc(cell(c, k))), esc(tp.how_to_open), esc(tp.hp_play_focus), esc(tp.decision_power)].join(',');
-                    });
-                    const header = [...cols, 'how_to_open', 'hp_play_focus', 'decision_power'];
-                    const csv = [header.join(','), ...rows].join('\n');
-                    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement('a');
-                    a.href = url;
-                    a.download = `stakeholders_${selectedAccount?.name || 'account'}.csv`.replace(/\s+/g, '_');
-                    a.click();
-                    URL.revokeObjectURL(url);
-                  };
+                  // The contacts download is the header Export (ExportButton).
+                  // Its contacts sheet keeps this page's old CSV columns: no
+                  // influence, priority, HP relevance, composite score or
+                  // priority flag (agreed 27 Sep), nor the data tool a contact
+                  // came from (refinements, 6 Oct) - see CONTACT_COLUMNS in
+                  // hp-backend services/export/tables.py.
 
                   const renderFilter = (label: string, value: string, onChange: (v: string) => void, options: string[]) => (
                     <select
@@ -4767,17 +4757,6 @@ export default function UserDashboardPage() {
                             </p>
                           )}
                         </div>
-                        {contactsList.length > 0 && (
-                        <button data-tour="stakeholder-export"
-                          type="button"
-                          onClick={handleExportCsv}
-                          disabled={filteredContacts.length === 0}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition disabled:opacity-40"
-                        >
-                          <FileSpreadsheet className="w-3.5 h-3.5" />
-                          <span>Export CSV</span>
-                        </button>
-                        )}
                       </div>
 
                       {/* No contacts: the body stays blank (client, 21 Oct). */}
