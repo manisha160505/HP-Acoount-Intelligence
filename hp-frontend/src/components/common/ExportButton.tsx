@@ -4,6 +4,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Download, FileSpreadsheet, FileText, Layers, Loader2, Users } from 'lucide-react';
 import api from '@/services/api';
 import logger, { toErrorField } from '@/lib/logger';
+import { ACTION_FAILED } from '@/lib/uiCopy';
 
 /** Pages the backend exports (EXPORTABLE_FEATURES in services/export/tables.py), in sidebar order. */
 const EXPORTABLE_PAGES: [string, string][] = [
@@ -23,21 +24,16 @@ interface Choice {
 
 const MENU_WIDTH = 300;
 
+/** The file name the server chose: `filename*` (UTF-8, any account name) first, then `filename`. */
 function filenameFrom(disposition: string | undefined, fallback: string): string {
+  const utf8 = /filename\*=UTF-8''([^;]+)/i.exec(disposition || '');
+  if (utf8) {
+    try {
+      return decodeURIComponent(utf8[1].trim());
+    } catch { /* malformed: use the plain name */ }
+  }
   const m = /filename="?([^";]+)"?/i.exec(disposition || '');
   return m ? m[1] : fallback;
-}
-
-async function errorText(err: unknown): Promise<string> {
-  // A blob request returns its JSON error as a blob too.
-  const data = (err as { response?: { data?: unknown } })?.response?.data;
-  if (data instanceof Blob) {
-    try {
-      const body = JSON.parse(await data.text());
-      return body?.error?.message || body?.detail || 'The export failed.';
-    } catch { /* not JSON */ }
-  }
-  return 'The export failed. Please try again.';
 }
 
 /**
@@ -114,7 +110,8 @@ export function ExportButton({ accountId, accountName, featureKey, featureLabel 
       URL.revokeObjectURL(url);
     } catch (err) {
       logger.warn('export failed', { error: toErrorField(err), params: c.params });
-      setError(await errorText(err));
+      // The approved wording for a failed action, never the server's text.
+      setError(ACTION_FAILED);
     } finally {
       setBusy(null);
     }
@@ -124,6 +121,7 @@ export function ExportButton({ accountId, accountName, featureKey, featureLabel 
     <>
       <button
         ref={button}
+        data-tour="header-export"
         type="button"
         aria-haspopup="menu"
         aria-expanded={open}
@@ -140,7 +138,7 @@ export function ExportButton({ accountId, accountName, featureKey, featureLabel 
         <span className="hidden lg:inline">{busy ? 'Exporting...' : 'Export'}</span>
       </button>
       {error && (
-        <span role="alert" className="text-[11px] font-semibold text-red-600 max-w-[220px] truncate" title={error}>
+        <span role="alert" className="text-[11px] font-semibold text-red-600 max-w-[260px] truncate" title={error}>
           {error}
         </span>
       )}
@@ -149,7 +147,8 @@ export function ExportButton({ accountId, accountName, featureKey, featureLabel 
           ref={menu}
           role="menu"
           aria-label="Export"
-          style={{ top: pos.top, left: pos.left, width: MENU_WIDTH }}
+          style={{ top: pos.top, left: pos.left, width: MENU_WIDTH,
+            maxHeight: `calc(100vh - ${pos.top + 8}px)`, overflowY: 'auto' }}
           className="fixed z-50 bg-white rounded-xl border border-gray-200 shadow-xl p-1.5 as-fade"
         >
           {choices.map((c) => (
@@ -174,7 +173,8 @@ export function ExportButton({ accountId, accountName, featureKey, featureLabel 
               <div className="px-3 pt-1 pb-1.5 text-[11px] font-bold text-gray-500">
                 All my accounts · one page (Excel) - can take a few minutes
               </div>
-              <div className="grid grid-cols-2 gap-0.5">
+              {/* One column, so every page name shows in full. */}
+              <div className="flex flex-col gap-0.5">
                 {allAccounts.map((c) => (
                   <button
                     key={c.params.features}
@@ -184,7 +184,7 @@ export function ExportButton({ accountId, accountName, featureKey, featureLabel 
                     className="flex items-center gap-2 px-3 py-1.5 rounded-md text-left text-xs font-semibold text-gray-700 transition hover:bg-slate-100 focus:bg-slate-100 focus:outline-none"
                   >
                     <span className="text-gray-400">{c.icon}</span>
-                    <span className="truncate">{c.label}</span>
+                    <span>{c.label}</span>
                   </button>
                 ))}
               </div>

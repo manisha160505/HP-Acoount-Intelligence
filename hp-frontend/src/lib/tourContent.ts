@@ -194,8 +194,8 @@ export const FEATURE_TOURS: Record<string, FeatureTour> = {
       },
       {
         title: 'Export',
-        body: 'Download the contact list as a spreadsheet.',
-        target: 'stakeholder-export',
+        body: 'Download the contact list as a spreadsheet with Export at the top of the page.',
+        target: 'header-export',
       },
     ],
   },

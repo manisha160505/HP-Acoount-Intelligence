@@ -15,7 +15,9 @@ pages and the same withheld scores.
 import logging
 import re
 import time
+import unicodedata
 from datetime import UTC, datetime
+from urllib.parse import quote
 
 from bson import ObjectId
 from fastapi import APIRouter, Depends, Query
@@ -111,9 +113,9 @@ def export(
     out = []
     for a in ids:
         for page in pages:
-            for w in get_account_feature_widgets(a, page, current_user):
-                out += [(title, PAGE_LABELS[page], rows)
-                        for title, rows in tables.widget_tables(names.get(a, a), w)]
+            widgets = get_account_feature_widgets(a, page, current_user)
+            out += [(sheet, PAGE_LABELS[page], rows, section)
+                    for sheet, section, rows in tables.page_tables(names.get(a, a), widgets)]
     title = (f"HP Account Intelligence export - {len(ids)} account(s), "
              f"{', '.join(PAGE_LABELS[p] for p in pages)}")
     notes = [f"Exported {datetime.now(UTC):%Y-%m-%d %H:%M} UTC by {current_user.get('email', '')}",
@@ -124,5 +126,16 @@ def export(
              len(ids), len(pages), len(out), len(body), time.time() - t0)
     filename = _filename([names.get(a, a) for a in ids], pages, format)
     return Response(content=body, media_type=_TYPES[format], headers={
-        "Content-Disposition": f'attachment; filename="{filename}"',
+        "Content-Disposition": content_disposition(filename),
         "Access-Control-Expose-Headers": "Content-Disposition"})
+
+
+def content_disposition(filename: str) -> str:
+    """The attachment header for any account name. Headers are Latin-1, so a
+    name with an en dash or in Japanese goes in `filename*` (UTF-8, RFC 6266 /
+    5987), with an ASCII `filename` for a client that does not read it."""
+    plain = re.sub("[–—]", "-", filename)                        # en / em dash
+    plain = unicodedata.normalize("NFKD", plain)
+    plain = "".join(ch for ch in plain if not unicodedata.combining(ch))   # e-acute -> e
+    plain = re.sub(r'[^\x20-\x7e]|["\\]', "_", plain)
+    return f"attachment; filename=\"{plain}\"; filename*=UTF-8''{quote(filename, safe='')}"

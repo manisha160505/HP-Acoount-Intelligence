@@ -16,15 +16,22 @@ _MAX_COL_WIDTH = 60
 
 
 def merge(tables) -> list:
-    """Tables with the same title (one per account) stacked into one, in the
-    order first seen: [(title, page, rows)]."""
+    """Tables of the same section (one per account) stacked into one, in the
+    order first seen: [(title, page, rows, section)].
+
+    `title` names the sheet or CSV file (kept short); `section`, the
+    dashboard's full name for it, is listed in the Contents sheet and is what
+    tables are stacked by, so two sections with the same short title stay
+    apart. A table given as (title, page, rows) uses its title as the section."""
     out: dict = {}
-    for title, page, rows in tables:
-        if title in out:
-            out[title][1].extend(rows)
+    for t in tables:
+        title, page, rows = t[:3]
+        section = t[3] if len(t) > 3 else title
+        if (page, section) in out:
+            out[(page, section)][1].extend(rows)
         else:
-            out[title] = (page, list(rows))
-    return [(t, page, rows) for t, (page, rows) in out.items()]
+            out[(page, section)] = (title, list(rows))
+    return [(title, page, rows, section) for (page, section), (title, rows) in out.items()]
 
 
 def _columns(rows) -> list:
@@ -56,7 +63,7 @@ def xlsx(tables, title: str, notes: list) -> bytes:
     openpyxl's streaming mode, so a large export does not hold every cell
     object in memory at once."""
     tables = merge(tables)
-    names = _sheet_names(t for t, _, _ in tables)
+    names = _sheet_names(t[0] for t in tables)
     wb = Workbook(write_only=True)
     bold = Font(bold=True)
 
@@ -77,10 +84,10 @@ def xlsx(tables, title: str, notes: list) -> bytes:
         contents.append([note])
     contents.append([])
     contents.append([styled(contents, h, bold) for h in ("Sheet", "Page", "Section", "Rows")])
-    for name, (t, page, rows) in zip(names, tables, strict=True):
-        contents.append([name, page, t, len(rows)])
+    for name, (_, page, rows, section) in zip(names, tables, strict=True):
+        contents.append([name, page, section, len(rows)])
 
-    for name, (_, _, rows) in zip(names, tables, strict=True):
+    for name, (_, _, rows, _) in zip(names, tables, strict=True):
         ws = wb.create_sheet(name)
         cols = _columns(rows)
         for i, c in enumerate(cols, start=1):
@@ -100,9 +107,12 @@ def csv_zip(tables, title: str, notes: list) -> bytes:
     tables = merge(tables)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("README.txt", "\n".join([title, *notes, ""]))
-        for name, (_, _, rows) in zip(_sheet_names(t for t, _, _ in tables), tables,
-                                      strict=True):
+        z.writestr("README.txt", "\n".join(
+            [title, *notes, "", "Files:",
+             *(f"{name}.csv - {page}: {section}" for name, (_, page, _, section)
+               in zip(_sheet_names(t[0] for t in tables), tables, strict=True)), ""]))
+        for name, (_, _, rows, _) in zip(_sheet_names(t[0] for t in tables), tables,
+                                         strict=True):
             cols = _columns(rows)
             text = io.StringIO()
             w = csv.writer(text)
