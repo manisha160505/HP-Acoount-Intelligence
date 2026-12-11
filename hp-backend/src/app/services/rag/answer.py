@@ -619,7 +619,13 @@ def ask(question, account_ids, history=None, top_k=30, facts_for=None) -> dict:
         out.update(answer=FAILED_REPLY, raw_answer=FAILED_REPLY, keyword_query=kq,
                    search_ms=search_ms, error=type(exc).__name__)
         return out
-    problems = [p for p in problems if p[1]]   # nothing to drop for "no citations"
+    if any(kind == NO_CITATIONS for kind, _ in problems):
+        # Still no citation after the retry: no sentence to drop, and an
+        # uncited answer is unchecked output, so it is refused.
+        repair["refused"] = True
+        answer = UNSUPPORTED_REPLY
+        log.info("rag answer: no citations after the retry; refused")
+        problems = []
     if problems:
         answer = drop_sentences(answer, [sent for _, sent in problems])
         repair["dropped"] = problems

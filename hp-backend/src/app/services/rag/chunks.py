@@ -23,6 +23,65 @@ DROP_KEYS = frozenset({
     "gate_rejections",
 })
 
+# What the client agreed not to show (27 Sep, 6 Oct): a contact's influence,
+# priority, HP relevance and composite score, the score weights, the priority
+# flag and the source tool. The chat can only quote what is indexed, so these
+# never reach the index. The same rules as the header Export
+# (services/export/tables.py, PR #124): share one copy once both are merged.
+CONTACT_FIELDS = ("contact_id", "name", "full_name", "title", "department", "normalized_department",
+                  "seniority_band", "email", "email_status", "phone", "phone_line_type",
+                  "linkedin_url")
+TALKING_POINT_FIELDS = ("contact_id", "full_name", "how_to_open", "hp_play_focus",
+                        "decision_power", "pain_points")
+# Per widget, the fields kept: a list of keys keeps those keys of each record.
+_ALLOWED = {
+    "stakeholder_contacts_grid": {"total_contacts_count": None, "department_distribution": None,
+                                  "contacts": CONTACT_FIELDS},
+    "stakeholder_influence_map": {"department_groups": ("department", "total_count"),
+                                  "seniority_breakdown": None},
+}
+# Per widget, fields left out at any depth. The Opportunity Map's entry path
+# names each play's target contacts by influence, and the page does not show it.
+_WIDGET_DROP = {
+    "opportunity_narrative_plays": frozenset((
+        "entry_path", "checks_met", "trigger_recency", "scale_fields_used", "rulebook_version",
+        "intent_timing_gate", "rule_label", "system_action", "prohibitions",
+        "indicative_only", "matched_terms")),
+}
+
+
+def _strip(value, keys: frozenset):
+    if isinstance(value, dict):
+        return {k: _strip(v, keys) for k, v in value.items() if k not in keys}
+    if isinstance(value, list):
+        return [_strip(v, keys) for v in value]
+    return value
+
+
+def shareable(widget_key: str, data):
+    """The widget's data without what the client agreed not to show."""
+    if not isinstance(data, dict):
+        return data
+    if widget_key == "stakeholder_talking_points":
+        tps = data.get("talking_points")
+        if isinstance(tps, dict):
+            tps = {k: {f: v[f] for f in TALKING_POINT_FIELDS if f in v} if isinstance(v, dict) else v
+                   for k, v in tps.items()}
+        return {"talking_points": tps} if tps is not None else {}
+    allow = _ALLOWED.get(widget_key)
+    if allow is None:
+        return _strip(data, _WIDGET_DROP.get(widget_key, frozenset()))
+    out = {}
+    for k, fields in allow.items():
+        if k not in data:
+            continue
+        v = data[k]
+        if fields is not None and isinstance(v, list):
+            v = [{f: r[f] for f in fields if f in r} for r in v if isinstance(r, dict)]
+        out[k] = v
+    return out
+
+
 # The field that names a record, in order of preference.
 TITLE_KEYS = ("name", "full_name", "headline", "title", "play_name", "objection",
               "category", "theme", "label", "topic", "technology", "tag", "family",
@@ -193,7 +252,7 @@ def widget_chunks(account: dict, feature_key: str, widget: dict, names: dict | N
     wkey = widget["widget_key"]
     if widget.get("status") not in ("available", "partial") or not widget.get("data"):
         return []
-    data = _withhold(wkey, _clean(compact(wkey, widget["data"])))
+    data = _withhold(wkey, _clean(compact(wkey, shareable(wkey, widget["data"]))))
     section = f"{widget.get('widget_name') or wkey} ({feature_key})"
     head = f"Account: {account['name']} | Section: {section}"
     pieces = []   # (item key, item title, lines)
@@ -376,10 +435,12 @@ def digest_chunk(account: dict, features: dict) -> dict | None:
     if feed.get("total_signals_count") is not None:
         lines.append(f"live signals in the last 12 months: {feed['total_signals_count']}")
     grid = _w(features, "stakeholder_contacts_grid")
-    deciders = [c for c in grid.get("contacts") or [] if isinstance(c, dict)
-                and c.get("influence_type") == "Decision Maker"]
-    for c in deciders[:8]:
-        lines.append(f"decision maker: {c.get('full_name', '')}, {c.get('title', '')}")
+    # Senior contacts by seniority, as the page shows it - not by influence,
+    # which the client agreed not to show.
+    senior = [c for c in grid.get("contacts") or [] if isinstance(c, dict)
+              and c.get("seniority_band") in ("C-Suite", "VP")]
+    for c in senior[:8]:
+        lines.append(f"senior contact: {c.get('full_name', '')}, {c.get('title', '')}")
     if grid.get("total_contacts_count") is not None:
         lines.append(f"contacts on the dashboard: {grid['total_contacts_count']}")
     if len(lines) < 3:

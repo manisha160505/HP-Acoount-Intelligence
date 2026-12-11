@@ -17,6 +17,7 @@ store.py). Like the regen worker, a laptop pointed at a shared database must
 not write to the shared index.
 """
 
+import hashlib
 import logging
 import os
 import threading
@@ -66,6 +67,34 @@ def mark(db, account_id: str) -> None:
         log.exception("rag index: could not mark account %s", account_id)
 
 
+META = "rag_index_meta"
+
+
+def overrides_changed(db) -> int:
+    """Hidden pages and masked fields (config/account_overrides.yaml) apply
+    when a widget is read, with no regeneration, so no commit marks the
+    accounts. On start, when the file differs from the one last indexed,
+    every active account is marked: re-indexing only re-embeds the chunks
+    that changed. Returns how many accounts were marked."""
+    from app.config import account_overrides
+
+    try:
+        with open(account_overrides.CONFIG_PATH, "rb") as fh:
+            digest = hashlib.sha256(fh.read()).hexdigest()
+    except OSError:
+        digest = ""
+    seen = db[META].find_one({"_id": "account_overrides"}) or {}
+    if seen.get("sha256") == digest:
+        return 0
+    ids = [str(a["_id"]) for a in db["accounts"].find({"status": "active"}, {"_id": 1})]
+    if seen:   # the first start only records the file; the backfill indexes everything
+        for a in ids:
+            mark(db, a)
+        log.info("rag index: account_overrides.yaml changed - %d account(s) marked", len(ids))
+    db[META].update_one({"_id": "account_overrides"}, {"$set": {"sha256": digest}}, upsert=True)
+    return len(ids) if seen else 0
+
+
 def account_chunks(db, account_id: str) -> list:
     """The account's chunks as the dashboard shows it today; [] when the
     account is gone or not active."""
@@ -110,6 +139,12 @@ def run_pending(db, limit: int = 20) -> int:
         except Exception as exc:
             attempts = int(job.get("attempts") or 0) + 1
             log.exception("rag index: account %s failed (attempt %d)", job["_id"], attempts)
+            if attempts >= MAX_ATTEMPTS:
+                # Not picked up again until the account changes: its old chunks
+                # stay searchable. `rag_index.py status` lists these.
+                log.error("rag index: account %s given up after %d attempts - run "
+                          "`scripts/rag_index.py backfill --account %s --apply`",
+                          job["_id"], attempts, job["_id"])
             db[QUEUE].update_one({"_id": job["_id"]}, {"$set": {
                 "claimed_at": None, "attempts": attempts,
                 "last_error": f"{type(exc).__name__}: {str(exc)[:300]}",
@@ -135,6 +170,10 @@ def _loop():
     db = get_db()
     # A claim left by a process that stopped mid-index is released on start.
     db[QUEUE].update_many({"claimed_at": {"$ne": None}}, {"$set": {"claimed_at": None}})
+    try:
+        overrides_changed(db)
+    except Exception:
+        log.exception("rag index: could not check account_overrides.yaml")
     while not _stop.is_set():
         try:
             run_pending(db)

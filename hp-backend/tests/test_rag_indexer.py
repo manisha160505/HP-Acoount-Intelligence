@@ -106,3 +106,28 @@ def test_sync_account_refuses_another_accounts_chunks():
         store.sync_account("a1", [{"chunk_id": "x", "account_id": "a2"}])
     with pytest.raises(ValueError):
         store.sync_account("", [])
+
+
+def test_a_change_to_account_overrides_marks_every_active_account(db, monkeypatch, tmp_path):
+    from app.config import account_overrides
+    f = tmp_path / "overrides.yaml"
+    f.write_text("a: 1\n")
+    monkeypatch.setattr(account_overrides, "CONFIG_PATH", str(f))
+    a = str(db["accounts"].insert_one({"name": "A", "status": "active"}).inserted_id)
+    db["accounts"].insert_one({"name": "Gone", "status": "inactive"})
+    assert indexer.overrides_changed(db) == 0          # first start: recorded only
+    assert indexer.overrides_changed(db) == 0          # unchanged
+    f.write_text("a: 2\n")
+    assert indexer.overrides_changed(db) == 1
+    assert db[indexer.QUEUE].find_one({"_id": a})["dirty_at"] is not None
+    assert indexer.overrides_changed(db) == 0
+
+
+def test_an_account_given_up_is_logged_as_an_error(db, monkeypatch, caplog):
+    monkeypatch.setattr(indexer, "reindex", lambda *_a: (_ for _ in ()).throw(RuntimeError("down")))
+    indexer.mark(db, "a1")
+    db[indexer.QUEUE].update_one({"_id": "a1"}, {"$set": {"attempts": indexer.MAX_ATTEMPTS - 1}})
+    _age(db, "a1", indexer.QUIET_SECONDS + 1)
+    with caplog.at_level("ERROR"):
+        indexer.run_pending(db)
+    assert any("given up" in r.getMessage() and r.levelname == "ERROR" for r in caplog.records)

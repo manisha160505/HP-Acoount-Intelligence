@@ -364,10 +364,56 @@ def test_check_skips_table_headers_labelled_verbs_and_thai_years():
     assert answer.check(text, ev)["problems"] == []
 
 
-def test_an_answer_with_no_citations_at_all_is_retried_but_never_emptied(monkeypatch):
+def test_an_answer_still_uncited_after_the_retry_is_refused(monkeypatch):
     bare = ("| Account | Score |\n|---|---|\n| Acme Corp | 70 out of 100 |\n"
             "Acme Corp has an urgency score of 70 today.")
     assert (answer.NO_CITATIONS, "") in answer.check(bare, [_overview("ACME CORP - SG", "1", 70)])["problems"]
     out, calls = _ask_with(monkeypatch, [bare, bare])
     assert len(calls) == 2 and answer.NO_CITATIONS in calls[1]
-    assert out["raw_answer"] == bare and not out["repair"]["refused"]
+    assert out["raw_answer"] == answer.UNSUPPORTED_REPLY and out["repair"]["refused"]
+    cited = "Acme Corp has an urgency score of 70 [E1].\nAcme Corp leads with print [E1]."
+    out, _ = _ask_with(monkeypatch, [bare, cited])
+    assert out["raw_answer"] == cited and not out["repair"]["refused"]
+
+
+def test_contact_scores_influence_and_priority_never_reach_a_chunk():
+    """Agreed with the client (27 Sep, 6 Oct): no influence, priority, HP
+    relevance or composite score, no priority flag, not the source tool."""
+    acc, feats = _account()
+    feats["stakeholder_map"] = [
+        _w("stakeholder_contacts_grid", {
+            "total_contacts_count": 2, "priority_contacts_count": 1, "priority_threshold": 61.5,
+            "score_weights": {"influence": 0.4}, "relevance_breakdown": {"High": 1},
+            "contacts": [{"contact_id": "c1", "full_name": "Sam Lee", "title": "CIO",
+                          "seniority_band": "C-Suite", "email": "sam@acme.test",
+                          "influence_type": "Decision Maker", "influence_source": "zoominfo-x",
+                          "hp_relevance_score": 87, "hp_relevance_band": "Very High",
+                          "stakeholder_score": 77.7, "is_priority_contact": True,
+                          "priority": "P1", "score_components": {"influence": 90},
+                          "score_weights": {"influence": 0.4},
+                          "buying_committee_persona": "Economic Buyer",
+                          "buying_committee_persona_source": "apollo-y"}]}, "Contacts"),
+        _w("stakeholder_influence_map", {
+            "influence_breakdown": {"Decision Maker": 1}, "buying_group_coverage": {"Influencer": 0},
+            "client_buying_committee": {"filled": [{"buying_committee_angle": "x"}]},
+            "department_groups": [{"department": "IT", "total_count": 2,
+                                   "lower_relevance_count": 1}],
+            "score_weights": {"influence": 0.4}}, "Departments"),
+        _w("stakeholder_talking_points", {"talking_points": {"c1": {
+            "full_name": "Sam Lee", "how_to_open": "Open on the print refresh",
+            "decision_power": "Signs off IT spend", "influence_type": "Decision Maker"}}},
+           "Opening Angles"),
+    ]
+    feats["solution_narrative_opportunity_map"][0]["data"]["opportunity_plays"][0]["entry_path"] = {
+        "target_contacts": [{"name": "Sam Lee", "influence_type": "Decision Maker",
+                             "why": "Decision Maker"}]}
+    text = "\n".join(c["text"] for c in chunks.account_chunks(acc, feats))
+    for banned in ("Decision Maker", "influence_type", "influence_source", "zoominfo-x",
+                   "hp_relevance", "Very High", "87", "stakeholder_score", "77.7",
+                   "is_priority", "priority_contacts_count", "priority_threshold", "61.5",
+                   "score_components", "score_weights", "P1", "Economic Buyer", "apollo-y",
+                   "buying_committee", "buying_group", "lower_relevance", "entry_path"):
+        assert banned not in text, banned
+    for kept in ("Sam Lee", "CIO", "sam@acme.test", "Open on the print refresh",
+                 "Signs off IT spend", "senior contact: Sam Lee, CIO"):
+        assert kept in text, kept

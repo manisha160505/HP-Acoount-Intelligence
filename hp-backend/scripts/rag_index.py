@@ -78,8 +78,9 @@ def status(db) -> None:
     print("collection:", store.config().name)
     print("waiting:", q.count_documents({"dirty_at": {"$ne": None}}),
           "| failing:", q.count_documents({"last_error": {"$ne": None}}),
+          "| given up (needs a backfill):", q.count_documents({"attempts": {"$gte": indexer.MAX_ATTEMPTS}}),
           "| indexed at least once:", q.count_documents({"indexed_at": {"$ne": None}}))
-    for row in q.find({"last_error": {"$ne": None}}).limit(10):
+    for row in q.find({"last_error": {"$ne": None}}).limit(20):
         print(f"  {row['_id']}: attempts {row.get('attempts')} - {row['last_error'][:120]}")
 
 
