@@ -21,6 +21,7 @@ import { CHAT_TIPS, MY_ACTIVITY_CARD } from '@/lib/tourContent';
 import { evaluatorFailureText } from '@/lib/uiCopy';
 import { CountUpText, ScoreRing, growDelay, useParallax } from '@/components/common/motion';
 import { Activity as ActivityIcon } from 'lucide-react';
+import { ExportButton } from '@/components/common/ExportButton';
 import { 
   WidgetResponse, 
   WidgetClassification,
@@ -1439,6 +1440,17 @@ export default function UserDashboardPage() {
               <span title={`Data as of: ${DATA_AS_OF_LABEL}`} className="text-[10px] font-mono text-slate-500 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 whitespace-nowrap">
                 <span className="hidden lg:inline">Data as of: </span>{DATA_AS_OF_LABEL}
               </span>
+            )}
+
+            {/* Download this page, every page of this account, or (on the
+                Executive Dashboard) every account, as Excel or CSV. */}
+            {selectedAccount && (
+              <ExportButton
+                accountId={selectedAccount.id}
+                accountName={selectedAccount.name}
+                featureKey={activeFeatureKey}
+                featureLabel={activeFeatureDef?.label ?? 'This page'}
+              />
             )}
 
             {/* The tour of the feature on screen. The whole tour runs once, on
