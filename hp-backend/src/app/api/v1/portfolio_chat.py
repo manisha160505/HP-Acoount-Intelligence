@@ -1,10 +1,14 @@
 """Ask one question across several accounts (the multi-account RAG chat).
 
-GET  /api/v1/portfolio-chat/status  -> {"enabled": bool}
-POST /api/v1/portfolio-chat/ask     {question, account_ids, history}
+GET  /api/v1/portfolio-chat/status   -> {"enabled": bool}
+GET  /api/v1/portfolio-chat/summary  -> My Accounts rows (rag/summary.py)
+POST /api/v1/portfolio-chat/ask      {question, account_ids, history}
 
 Off unless RAG_CHAT_ENABLED=1 and the Vertex collection is configured
-(RAG_GCP_PROJECT, RAG_COLLECTION): the UI hides the entry point when off.
+(RAG_GCP_PROJECT, RAG_COLLECTION), and then only for users switched on one by
+one (`portfolio_view: true` on the user, set by scripts/portfolio_pilot.py):
+the client pilots it before anyone else sees it. Everyone else gets 404 and
+no entry point.
 
 The account list is checked on the server (rag/access.py): every id must be
 one of the user's accounts, or the whole request fails as "not found". A
@@ -14,10 +18,12 @@ failed answer is a 200 with the "try a narrower question" reply, never a 500.
 import logging
 import os
 
+from bson import ObjectId
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 
 from app.core.deps import require_user_role
+from app.database.mongodb import get_db
 from app.errors import APIError, ErrorCode
 from app.services.rag.access import MAX_ACCOUNTS, allowed_account_ids
 
@@ -44,15 +50,35 @@ def enabled() -> bool:
             and bool(os.environ.get("RAG_GCP_PROJECT", "").strip()))
 
 
+def switched_on_for(user: dict) -> bool:
+    """On for the deployment and for this user. Read from the database on each
+    call, so switching a user off applies at once."""
+    if not enabled() or not ObjectId.is_valid(str(user.get("id") or "")):
+        return False
+    doc = get_db()["users"].find_one({"_id": ObjectId(str(user["id"]))}, {"portfolio_view": 1})
+    return bool((doc or {}).get("portfolio_view"))
+
+
+def _require(user: dict) -> None:
+    if not switched_on_for(user):
+        raise APIError(ErrorCode.RESOURCE_NOT_FOUND, "Not available.")
+
+
 @router.get("/status")
-def status(_user: dict = Depends(require_user_role)):
-    return {"enabled": enabled()}
+def status(user: dict = Depends(require_user_role)):
+    return {"enabled": switched_on_for(user)}
+
+
+@router.get("/summary")
+def summary(user: dict = Depends(require_user_role)):
+    _require(user)
+    from app.services.rag import summary as rag_summary
+    return {"accounts": rag_summary.rows(get_db(), user)}
 
 
 @router.post("/ask")
 def ask(body: AskRequest, user: dict = Depends(require_user_role)):
-    if not enabled():
-        raise APIError(ErrorCode.RESOURCE_NOT_FOUND, "Not available.")
+    _require(user)
     ids = allowed_account_ids(user, body.account_ids)
     from app.services.rag import answer as rag_answer  # cloud clients load on first use
 
