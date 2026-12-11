@@ -81,7 +81,7 @@ def main():
     acc = qset["accounts"]
     qs = [q for q in qset["questions"] if len(sys.argv) < 3 or q["id"] in sys.argv[2:]]
     use_baseline = os.environ.get("BASELINE") == "1"
-    s = rc.session(prefer_admin=False) if use_baseline else None
+    s = rc.session(prefer_admin=os.environ.get("BASELINE_ADMIN") == "1") if use_baseline else None
     answer.account_names(list(acc.values()))     # warm the connections once
 
     def run(q):
