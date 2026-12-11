@@ -178,4 +178,8 @@ def update_account_status(
     if not updated:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
 
+    # The chat index follows: a closed account's chunks are removed, a
+    # reopened one is indexed again.
+    from app.services.rag import indexer as rag_indexer
+    rag_indexer.mark(db, account_id)
     return serialize_account(updated)

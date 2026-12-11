@@ -1053,3 +1053,14 @@ def test_rebase_dry_run_writes_nothing(h):
     engine = _bumped(h)
     assert rebase.rebase_account(engine, acct, set(), dry_run=True)["A"] == "rebased"
     assert engine.status(acct)["nodes"]["A"]["lifecycle"] == "STALE"
+
+
+def test_a_committed_run_marks_the_account_for_the_chat_index(h, monkeypatch):
+    from app.services.rag import indexer as rag_indexer
+    marked = []
+    monkeypatch.setattr(rag_indexer, "mark", lambda _db, a: marked.append(a))
+    acct = h.account()
+    h.upload(acct, "d3", "z\n1\n")
+    h.submit(acct)
+    h.drain()
+    assert marked and set(marked) == {acct}

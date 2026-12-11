@@ -18,8 +18,12 @@ The number of accounts is not the reason: more accounts are a `fetch`, `chunk`,
 2. **Account access.** The endpoint checks every requested id with the dashboard's own
    rule (`access.allowed_account_ids`) and refuses the request if any is not the user's.
    The test page in this folder still lets you pick any account.
-3. **Automatic index updates.** The index changes only when `sync` is run; it
-   should update when a dashboard is refreshed, in its own (not test) collection.
+3. **Automatic index updates.** Built (`rag/indexer.py`): each regeneration commit marks
+   the account; once it has been quiet for 2 minutes its chunks are rebuilt from the same
+   read the dashboard serves and only that account's changed chunks are replaced. A closed
+   account's chunks are removed. On with `RAG_INDEX_ENABLED=1`. Still to do: create the
+   production collection and load it (`scripts/rag_index.py create` / `backfill`, about
+   USD 6-7 for every account), which needs a go-ahead.
 4. **New packages.** `google-cloud-vectorsearch` and `google-genai` are added to
    `requirements.txt`, so the server would install them on its next deploy.
 

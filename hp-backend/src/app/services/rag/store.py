@@ -109,19 +109,35 @@ def delete() -> None:
         request=vs.DeleteCollectionRequest(name=config().name)).result(timeout=600)
 
 
-def existing_ids() -> dict:
-    """chunk_id -> content_hash of every object in the collection."""
-    ids, token = {}, ""
+def _objects(flt: dict, fields: list):
+    """(object id, data) of every object matching `flt`, page by page."""
+    token = ""
     while True:
         page = _client("search").query_data_objects(vs.QueryDataObjectsRequest(
-            parent=config().name, filter={"chunk_id": {"$ne": ""}},
-            output_fields=vs.OutputFields(data_fields=["chunk_id", "content_hash"]),
+            parent=config().name, filter=flt,
+            output_fields=vs.OutputFields(data_fields=fields),
             page_size=1000, page_token=token))
         for obj in page.data_objects if hasattr(page, "data_objects") else page:
-            ids[obj.name.rsplit("/", 1)[-1]] = dict(obj.data).get("content_hash", "")
+            yield obj.name.rsplit("/", 1)[-1], dict(obj.data)
         token = getattr(page, "next_page_token", "")
         if not token:
-            return ids
+            return
+
+
+def existing_ids(account_id: str | None = None) -> dict:
+    """chunk_id -> content_hash of every object in the collection, or of one
+    account's objects."""
+    flt = {"account_id": {"$eq": account_id}} if account_id else {"chunk_id": {"$ne": ""}}
+    return {oid: d.get("content_hash", "") for oid, d in _objects(flt, ["chunk_id", "content_hash"])}
+
+
+def indexed_accounts() -> dict:
+    """account_id -> number of chunks held for it."""
+    out: dict = {}
+    for _oid, d in _objects({"chunk_id": {"$ne": ""}}, ["account_id"]):
+        a = d.get("account_id", "")
+        out[a] = out.get(a, 0) + 1
+    return out
 
 
 def remove(ids: list) -> int:
@@ -173,6 +189,24 @@ def sync(chunks: list, progress=None) -> dict:
         raise ValueError("no chunks given; refusing to empty the collection")
     want = {c["chunk_id"]: c for c in chunks}
     have = existing_ids()
+    stale = sorted(x for x, h in have.items() if x not in want or want[x]["content_hash"] != h)
+    remove(stale)
+    keep = set(have) - set(stale)
+    missing = [c for cid, c in want.items() if cid not in keep]
+    return {"removed": len(stale), "added": load(missing, progress=progress),
+            "unchanged": len(keep)}
+
+
+def sync_account(account_id: str, chunks: list, progress=None) -> dict:
+    """Make the collection hold exactly `chunks` for one account: its stale and
+    changed chunks removed, the missing ones embedded and added. Other accounts
+    are never touched. An empty list removes the account (gone or inactive)."""
+    if not account_id:
+        raise ValueError("sync_account needs an account id")
+    if any(c.get("account_id") != account_id for c in chunks):
+        raise ValueError("every chunk must belong to the account being synced")
+    want = {c["chunk_id"]: c for c in chunks}
+    have = existing_ids(account_id)
     stale = sorted(x for x, h in have.items() if x not in want or want[x]["content_hash"] != h)
     remove(stale)
     keep = set(have) - set(stale)
