@@ -50,6 +50,7 @@ from pymongo.errors import DuplicateKeyError
 
 from app.observability import pipeline
 from app.services.extractors.datasets import DatasetFileMissing
+from app.services.rag import indexer as rag_indexer
 from app.services.regen import (
     context as run_context,
     data_gaps,
@@ -501,6 +502,10 @@ class Engine:
                                 int(committed.get("rev") or 0) - 1)
         if self.mirror_enabled and node.widgets:
             self._mirror(account_id, generation, int(committed.get("rev") or 0))
+        if node.widgets:
+            # The chat's search index rebuilds this account once it is quiet
+            # (rag/indexer.py). A no-op unless RAG_INDEX_ENABLED; never raises.
+            rag_indexer.mark(self.db, account_id)
 
         # Dependents a run already queued can go now. Dependents nobody asked
         # for are left stale - derived, shown on the admin page - not queued.

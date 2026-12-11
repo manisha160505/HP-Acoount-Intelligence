@@ -108,9 +108,23 @@ async def lifespan(app: FastAPI):
         logger.exception("Regeneration engine did not start. Published widgets "
                          "are still served; nothing regenerates until it does.")
 
+    # The chat's search index follows committed dashboards (rag/indexer.py).
+    # Off unless RAG_INDEX_ENABLED=1, like the regen worker.
+    try:
+        from app.services.rag import indexer as rag_indexer
+        rag_indexer.start()
+    except Exception:
+        logger.exception("Chat index updater did not start. The chat still answers "
+                         "from the index as it is.")
+
     _log_readiness()
     yield
 
+    try:
+        from app.services.rag import indexer as rag_indexer
+        rag_indexer.stop()
+    except Exception:
+        logger.exception("Chat index updater did not stop cleanly.")
     try:
         from app.services.regen import worker as regen_worker
         regen_worker.stop()

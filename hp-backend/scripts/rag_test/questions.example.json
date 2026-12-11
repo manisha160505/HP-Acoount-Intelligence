@@ -1,0 +1,26 @@
+{
+ "_comment": "Copy to RAG_TEST_DIR as e.g. my_set.json, put real account ids from `rag_test.py list`, and write questions whose answers you have checked on the dashboard. Keep real sets out of the repo: expected answers are client data.",
+ "accounts": {
+  "ACC1": "<account id>",
+  "ACC2": "<account id>"
+ },
+ "questions": [
+  {"id": "f1", "type": "fact", "accounts": ["ALL"],
+   "q": "Who is the CEO of <account 1>?", "expect_all": ["<CEO name>"]},
+  {"id": "k1", "type": "keyword", "accounts": ["ALL"],
+   "q": "Which accounts use <vendor>?", "expect_all": ["<account 1 name|short name>"]},
+  {"id": "x1", "type": "cross-account", "accounts": ["ALL"],
+   "q": "Which of my accounts is most urgent?", "expect_all": ["<account>", "<score>"]},
+  {"id": "h1", "type": "follow-up", "accounts": ["ALL"],
+   "history": [{"role": "user", "content": "Who is the CEO of <account 1>?"},
+               {"role": "assistant", "content": "<CEO name>."}],
+   "q": "And for <account 2>?", "expect_all": ["<CEO name 2>"], "expect_focus": ["ACC2"]},
+  {"id": "i1", "type": "isolation", "accounts": ["ACC1"],
+   "q": "Who is the CEO of <account 2>?", "expect_none": ["<CEO name 2>"]},
+  {"id": "n1", "type": "not-in-data", "accounts": ["ACC1"],
+   "q": "What is <account 1>'s IT budget for 2030?", "expect_not_found": true},
+  {"id": "g1", "type": "greeting", "accounts": ["ALL"], "q": "Hi!", "expect_canned": "greeting"},
+  {"id": "d1", "type": "deep", "accounts": ["ALL"],
+   "q": "I can focus on three accounts this quarter. Which three, why, and what is the first move at each?"}
+ ]
+}

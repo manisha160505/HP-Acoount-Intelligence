@@ -773,6 +773,14 @@ export default function UserDashboardPage() {
   // copying, emailing and the history posted back to the model. They are kept
   // apart deliberately: a tag is presentation, and nothing downstream of the
   // screen should ever see one.
+  // "Ask across all my accounts" in Strategy Chat: only for users the server
+  // has switched on for the consolidated view (portfolio-chat/status).
+  const [portfolioEnabled, setPortfolioEnabled] = useState(false);
+  useEffect(() => {
+    api.get<{ enabled: boolean }>('/portfolio-chat/status')
+      .then((r) => setPortfolioEnabled(Boolean(r.data?.enabled)))
+      .catch(() => setPortfolioEnabled(false));
+  }, []);
   const [chatMessages, setChatMessages] = useState<Array<{ id: string; sender: 'user' | 'assistant'; text: string; clean?: string; timestamp: string; citations?: any[]; available?: boolean; personaTitle?: string; dropped?: number }>>([]);
   const [chatPending, setChatPending] = useState(false);
   // Which stage of the answer is running. An answer takes around fifteen
@@ -8203,14 +8211,23 @@ export default function UserDashboardPage() {
                   return (
                     <div className="space-y-6 animate-fade-in">
                       {/* Top Header */}
-                      <div data-tour="chat-header" className="border-b border-slate-200 pb-4">
-                        <h3 className="text-xl font-extrabold text-slate-900 tracking-tight flex items-center gap-2">
-                          <MessageSquare className="w-6 h-6 text-hp-navy" />
-                          <span>AI Strategy Chat</span>
-                        </h3>
-                        <p className="text-xs text-slate-500 mt-0.5">
-                          Brainstorm GTM &amp; ABM strategy for {companyName} - grounded in account intelligence
-                        </p>
+                      <div data-tour="chat-header" className="border-b border-slate-200 pb-4 flex flex-col md:flex-row md:items-end justify-between gap-3">
+                        <div>
+                          <h3 className="text-xl font-extrabold text-slate-900 tracking-tight flex items-center gap-2">
+                            <MessageSquare className="w-6 h-6 text-hp-navy" />
+                            <span>AI Strategy Chat</span>
+                          </h3>
+                          <p className="text-xs text-slate-500 mt-0.5">
+                            Brainstorm GTM &amp; ABM strategy for {companyName} - grounded in account intelligence
+                          </p>
+                        </div>
+                        {portfolioEnabled && (
+                          <a href="/portfolio#chat"
+                             className="inline-flex items-center gap-1.5 self-start md:self-auto px-3 py-2 rounded-xl border border-hp-navy/30 bg-blue-50/60 text-xs font-bold text-hp-navy hover:bg-blue-50 transition">
+                            <MessageSquare className="w-3.5 h-3.5" />
+                            Ask across all my accounts
+                          </a>
+                        )}
                       </div>
 
                       {/* Grounding Bar */}

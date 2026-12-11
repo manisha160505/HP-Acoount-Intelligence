@@ -17,7 +17,8 @@ import {
   pageNumbers,
   paginate,
 } from '@/lib/accountSelection';
-import { ArrowRight, Building2, ChevronLeft, ChevronRight, Loader2, Search, X } from 'lucide-react';
+import { ArrowRight, Building2, ChevronLeft, ChevronRight, Loader2, MessagesSquare, Search, X } from 'lucide-react';
+import Link from 'next/link';
 import { TryAgain } from '@/components/common/TryAgain';
 
 /**
@@ -39,6 +40,14 @@ export default function AccountSelectionPage() {
   const [page, setPage] = useState(1);
   const [openingId, setOpeningId] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+  // "Ask across accounts" shows only where the server has it switched on.
+  const [chatEnabled, setChatEnabled] = useState(false);
+
+  useEffect(() => {
+    api.get<{ enabled: boolean }>('/portfolio-chat/status')
+      .then((r) => setChatEnabled(Boolean(r.data?.enabled)))
+      .catch(() => setChatEnabled(false));
+  }, []);
 
   const load = useCallback(async () => {
     setIsLoading(true);
@@ -117,6 +126,12 @@ export default function AccountSelectionPage() {
                 <span className="as-fade text-slate-400"> {accounts.length} available.</span>
               )}
             </p>
+            {chatEnabled && accounts.length > 1 && (
+              <Link href="/portfolio"
+                className="as-fade mt-4 inline-flex items-center gap-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 px-3.5 py-2 text-xs font-bold text-white transition-colors">
+                <MessagesSquare className="w-4 h-4" /> My Accounts &amp; Strategy Chat
+              </Link>
+            )}
           </div>
         </ParallaxBand>
 
