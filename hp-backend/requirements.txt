@@ -83,3 +83,9 @@ opentelemetry-exporter-gcp-monitoring>=1.7.0a0
 
 # Exporting to a non-Google OTLP collector instead of, or alongside, the above.
 opentelemetry-exporter-otlp-proto-grpc>=1.27,<2
+
+# Multi-account chat (services/rag): Vertex AI Vector Search 2.0 for the chunk
+# store (beta API: pinned to the minor version it was written against) and the
+# Gen AI SDK for Gemini on Vertex. Verified on 0.11.6 and 1.75.0.
+google-cloud-vectorsearch>=0.11.6,<0.12
+google-genai>=1.75,<2
