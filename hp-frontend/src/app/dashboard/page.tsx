@@ -11,7 +11,7 @@ import { isAdminRole } from '@/types/auth';
 import api, { API_URL, postStream } from '@/services/api';
 import { CompanyAccount } from '@/types/account';
 import { NORTHSTAR_SIDEBAR_GROUPS } from '@/lib/features';
-import { activeAccountFrom, dashboardHref } from '@/lib/accountSelection';
+import { activeAccountFrom, dashboardHref, featureKeyFromSearch } from '@/lib/accountSelection';
 import { EmailTag, PhoneTag } from '@/components/stakeholder/ContactTags';
 import { displayCase, displayPlace, fmtDate as formatDate } from '@/lib/format';
 import { track, stopFeatureTime } from '@/lib/track';
@@ -1002,6 +1002,14 @@ export default function UserDashboardPage() {
       if (match) {
         setSelectedAccountId(match.id);
         setSelectedAccount(match);
+        // A link from the portfolio chat may name the page to open. Only a
+        // known feature this account shows is honoured; anything else is ignored.
+        const wantedFeature = featureKeyFromSearch(window.location.search);
+        if (wantedFeature
+            && !(match.hidden_features ?? []).includes(wantedFeature)
+            && NORTHSTAR_SIDEBAR_GROUPS.some(g => g.items.some(i => i.key === wantedFeature))) {
+          setActiveFeatureKey(wantedFeature);
+        }
       } else {
         router.replace('/accounts');
       }

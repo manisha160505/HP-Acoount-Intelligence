@@ -29,7 +29,13 @@ export default function PortfolioPage() {
   const [scope, setScope] = useState<Scope>('all');
 
   useEffect(() => {
-    const read = () => setTab(window.location.hash === '#chat' ? 'chat' : 'accounts');
+    // Only the two tab hashes switch tab; any other hash (e.g. an in-page
+    // anchor) is ignored so it cannot bounce the user off the chat.
+    const read = () => {
+      const h = window.location.hash;
+      if (h === '#chat') setTab('chat');
+      else if (h === '#accounts') setTab('accounts');
+    };
     read();
     window.addEventListener('hashchange', read);
     return () => window.removeEventListener('hashchange', read);
