@@ -18,8 +18,16 @@ export const ACCOUNT_PAGE_SIZE = 20;
 
 /** The dashboard route for an account. The `account` query parameter is what
  *  makes the selection survive a refresh. */
-export function dashboardHref(accountId: string): string {
-  return `/dashboard?account=${encodeURIComponent(accountId)}`;
+export function dashboardHref(accountId: string, featureKey?: string): string {
+  const base = `/dashboard?account=${encodeURIComponent(accountId)}`;
+  return featureKey ? `${base}&feature=${encodeURIComponent(featureKey)}` : base;
+}
+
+/** The feature key in a `?feature=` query string, or null. The caller checks
+ *  it against the features the account actually shows. */
+export function featureKeyFromSearch(search: string): string | null {
+  const key = new URLSearchParams(search).get('feature');
+  return key && /^[a-z0-9_]+$/.test(key.trim()) ? key.trim() : null;
 }
 
 /** Where a signed-in user lands: sellers choose an account first. */

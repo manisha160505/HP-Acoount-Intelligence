@@ -174,3 +174,8 @@ test('empty results: no items, "0 of 0", one page and nothing to go to', () => {
     [0, 0, 0, 0, 1, 1]);
   assert.deepEqual(paginate([], 1).items, []);
 });
+
+test('dashboardHref adds a feature only when given', () => {
+  assert.equal(dashboardHref('a b'), '/dashboard?account=a%20b');
+  assert.equal(dashboardHref('x', 'tech_landscape'), '/dashboard?account=x&feature=tech_landscape');
+});

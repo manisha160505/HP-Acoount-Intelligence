@@ -6,9 +6,9 @@ import api from '@/services/api';
 import { dashboardHref } from '@/lib/accountSelection';
 import { AccountPicker } from '@/components/users/AccountPicker';
 import { ChatMarkdown } from '@/components/chat/ChatMarkdown';
-import { CheckCircle2, FileText, Info, Loader2, Mail, MessageSquare, RotateCcw, Send, Sparkles, X } from 'lucide-react';
+import { ACROSS_LABEL, Source, cleanSection } from '@/components/chat/sources';
+import { CheckCircle2, ChevronDown, ChevronRight, ExternalLink, FileText, Info, Loader2, Mail, MessageSquare, RotateCcw, Send, Sparkles, X } from 'lucide-react';
 
-interface Source { n: number; account: string; account_id: string; section: string; item: string }
 interface Reply {
   answer: string; sources: Source[]; category: string; accounts_searched: number;
   repair: { retried?: boolean; dropped?: number; refused?: boolean }; ms: number;
@@ -27,6 +27,77 @@ const EXAMPLES = [
   'Which accounts should I review first for a Poly campaign, and why?',
   'Rank my accounts by urgency and give the #1 HP play for each.',
 ];
+
+interface SourceGroup { key: string; label: string; accountId: string; items: Source[] }
+function groupSources(sources: Source[], linkable: (id: string) => boolean): SourceGroup[] {
+  const groups = new Map<string, SourceGroup>();
+  for (const s of [...sources].sort((a, b) => a.n - b.n)) {
+    const key = s.account_id ? `a:${s.account_id}` : 'across';
+    const g = groups.get(key) ?? {
+      key, accountId: s.account_id && linkable(s.account_id) ? s.account_id : '',
+      label: s.account_id ? s.account : ACROSS_LABEL, items: [],
+    };
+    g.items.push(s);
+    groups.set(key, g);
+  }
+  return Array.from(groups.values());  // Map keeps first-seen order = lowest source number
+}
+
+function SourcesBlock({ idPrefix, sources, linkable, open, onToggle }: {
+  idPrefix: string; sources: Source[]; linkable: (id: string) => boolean; open: boolean; onToggle: () => void;
+}) {
+  const groups = groupSources(sources, linkable);
+  const accountCount = groups.filter((g) => g.key !== 'across').length;
+  const summary = `All sources · ${sources.length}${accountCount ? ` from ${accountCount} account${accountCount === 1 ? '' : 's'}` : ''}`;
+  return (
+    <div className="pt-2 border-t border-slate-200/80 space-y-2">
+      <button type="button" onClick={onToggle} aria-expanded={open}
+        className="flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-hp-navy">
+        {open ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+        <span>{summary}</span>
+        <span className="font-bold text-hp-navy ml-1">{open ? 'Hide' : 'Show'}</span>
+      </button>
+      {open && (
+        <div className="space-y-2">
+          {groups.map((g) => (
+            <div key={g.key} className="rounded-xl border border-slate-200 bg-white px-3 py-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-bold text-slate-800 truncate">{g.label}</span>
+                {g.accountId && (
+                  <Link href={dashboardHref(g.accountId)}
+                    className="text-[10px] font-bold text-hp-navy hover:underline inline-flex items-center gap-1 flex-shrink-0">
+                    Open dashboard <ExternalLink className="w-3 h-3" />
+                  </Link>
+                )}
+              </div>
+              <ul className="mt-1.5 space-y-0.5">
+                {g.items.map((s) => {
+                  const body = (
+                    <>
+                      <span className="text-[11px] font-semibold text-slate-700 flex-shrink-0">{cleanSection(s.section)}</span>
+                      {s.item && <span className="text-[10px] text-slate-500 truncate min-w-0" title={s.item}>{s.item}</span>}
+                    </>
+                  );
+                  const cls = 'flex items-center gap-2 rounded-lg px-1.5 py-1 min-w-0';
+                  return (
+                    <li key={s.n} className="rounded-lg">
+                      {g.accountId ? (
+                        <Link href={dashboardHref(g.accountId, s.feature_key || undefined)}
+                          title={`${cleanSection(s.section)}${s.item ? ` - ${s.item}` : ''}`}
+                          className={`${cls} hover:bg-slate-50`}>{body}</Link>
+                      ) : <div className={cls}>{body}</div>}
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 const stamp = () => new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
 /**
@@ -51,6 +122,12 @@ export function PortfolioChat({ accounts, scope, onScope, selected, onSelect }: 
   const [pickDraft, setPickDraft] = useState<Set<string>>(new Set());
   const [showIncluded, setShowIncluded] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const toggleSources = (id: string) => setExpanded((p) => {
+    const n = new Set(p);
+    if (n.has(id)) n.delete(id); else n.add(id);
+    return n;
+  });
   const endRef = useRef<HTMLDivElement>(null);
 
   const inScope = scope === 'all' ? accounts : accounts.filter((a) => selected.has(a.id));
@@ -152,25 +229,15 @@ export function PortfolioChat({ accounts, scope, onScope, selected, onSelect }: 
                         <Sparkles className="w-3.5 h-3.5 text-amber-500" />
                         <span className="text-xs font-black text-hp-navy">ABM Strategy Assistant</span>
                       </div>
-                      <ChatMarkdown text={t.content} idPrefix={t.id} maxSource={t.reply?.sources.length ?? 0} />
+                      <ChatMarkdown text={t.content} idPrefix={t.id} sources={t.reply?.sources ?? []}
+                        linkable={(id) => names.has(id)} />
                       {(t.reply?.repair?.dropped ?? 0) > 0 && (
                         <p className="text-[10px] text-slate-500">Lines the account evidence did not support were left out of this answer.</p>
                       )}
                       {t.reply && t.reply.sources.length > 0 && (
-                        <div className="pt-2 border-t border-slate-200/80 space-y-1.5">
-                          <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500 block">Sources ({t.reply.sources.length})</span>
-                          {t.reply.sources.map((s) => (
-                            <div key={s.n} id={`${t.id}-src-${s.n}`} className="text-[10px] text-slate-600 leading-relaxed scroll-mt-24">
-                              <span className="font-bold text-slate-400 mr-1">{s.n}.</span>
-                              {s.account_id && names.has(s.account_id) ? (
-                                <Link href={dashboardHref(s.account_id)} className="text-hp-navy hover:underline inline-flex items-center gap-1">
-                                  <FileText className="w-3 h-3 flex-shrink-0" /><span>{s.account}</span>
-                                </Link>
-                              ) : <span className="font-semibold">{s.account}</span>}
-                              <span> — {s.section}{s.item ? ` › ${s.item}` : ''}</span>
-                            </div>
-                          ))}
-                        </div>
+                        <SourcesBlock idPrefix={t.id} sources={t.reply.sources}
+                          linkable={(id) => names.has(id)}
+                          open={expanded.has(t.id)} onToggle={() => toggleSources(t.id)} />
                       )}
                       <div className="flex items-center gap-3 pt-1">
                         <button type="button" onClick={() => { navigator.clipboard?.writeText(t.content.replace(/\[\d+\]/g, '')); setCopied(t.id); setTimeout(() => setCopied(null), 1500); }}
