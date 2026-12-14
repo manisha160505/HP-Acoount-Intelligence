@@ -3,17 +3,25 @@
 import React, { useMemo, useState } from 'react';
 import Link from 'next/link';
 import { dashboardHref } from '@/lib/accountSelection';
-import { Activity, LayoutGrid, MessageSquare, Search, Zap } from 'lucide-react';
+import { Activity, ExternalLink, LayoutGrid, MessageSquare, Search, Zap } from 'lucide-react';
 
 export interface SummaryPlay {
   category: string; title: string; priority: string; products: string[];
-  evidence: { quote: string; statement: string; kind: string } | null;
+  /** source_url: the article the News & Signals page links, '' when none.
+   *  page: the dashboard page that shows this evidence, '' when none. */
+  evidence: { quote: string; statement: string; kind: string;
+              source_url?: string; source_label?: string; page?: string } | null;
 }
 export interface SummaryRow {
   id: string; name: string; country: string;
   urgency_score: number | null; urgency_max_score: number | null;
   plays: SummaryPlay[];
   latest_signal: { headline: string; date: string } | null;
+}
+
+/** The link's host, for a source with no publisher name. */
+function hostLabel(href: string): string {
+  try { return new URL(href).hostname.replace(/^www\./, ''); } catch { return ''; }
 }
 
 type SortKey = 'urgency_desc' | 'urgency_asc' | 'latest' | 'name';
@@ -227,6 +235,24 @@ export function AccountSummary({ rows, selected, onSelect, onChat }: {
                           <span className="inline-block mb-1 px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 text-[10px] font-bold">{p.evidence.kind}</span>
                           <div className="font-semibold text-slate-900">{p.evidence.quote}</div>
                           {p.evidence.statement && <div className="text-slate-600 mt-0.5">{p.evidence.statement}</div>}
+                          {(p.evidence.source_url || p.evidence.page) && (
+                            <div className="flex flex-wrap gap-x-3 gap-y-1 mt-1.5 text-[11px] font-semibold">
+                              {p.evidence.source_url && (
+                                <a href={p.evidence.source_url} target="_blank" rel="noopener noreferrer"
+                                   title={p.evidence.source_url}
+                                   className="inline-flex items-center gap-1 text-hp-blue hover:underline">
+                                  Source: {p.evidence.source_label || hostLabel(p.evidence.source_url) || 'article'}
+                                  <ExternalLink className="w-3 h-3" />
+                                </a>
+                              )}
+                              {p.evidence.page && (
+                                <Link href={dashboardHref(r.id, p.evidence.page)}
+                                      className="text-slate-500 hover:text-hp-blue hover:underline">
+                                  View in dashboard
+                                </Link>
+                              )}
+                            </div>
+                          )}
                         </>
                       )}
                       {i === 0 && r.latest_signal && (
