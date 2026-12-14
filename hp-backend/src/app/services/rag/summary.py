@@ -10,18 +10,25 @@ Evidence sources: the client asked (Dec) for the evidence to be clickable, using
 the links the dashboard already shows. The play's evidence keeps no link of its
 own, so a news quote is matched back to its item in the account's News &
 Signals feed and given that item's link, chosen as the dashboard chooses it
-(resolved link first) and dropped when the link check found it dead. Every
-piece of evidence also names the dashboard page that shows its dataset.
+(resolved link first). A link the dashboard hides is not shown: one either link
+check found broken (`link_checks`, stripped by the dashboard's own
+`links.strip_broken`; `link_health`, the page's unreachable list). Every piece
+of evidence also names the dashboard page that shows its dataset.
 """
 
+import logging
 import re
 
 from bson import ObjectId
 
 from app.config import account_overrides
 from app.core.deps import is_admin
+from app.services import links as link_checks
 from app.services.hp import link_health
+from app.services.links.collect import SOURCE_CHAIN
 from app.services.regen import store as widget_store
+
+log = logging.getLogger(__name__)
 
 PLAYS_PER_ACCOUNT = 2
 _COUNTRY = re.compile(r"\s+-\s+([A-Z]{2})$")
@@ -37,7 +44,8 @@ _PAGE_OF_DATASET = {"technographics": "tech_landscape", "firmographics": "execut
                     "hp_category_intent": "intent_demand_signals",
                     "intent_score": "intent_demand_signals"}
 _NEWS_PAGE = "recent_news_signals"
-_NEWS_TEXT_FIELDS = ("headline", "raw_headline", "evidence_sentence")
+_HEADLINE_FIELDS = ("headline", "raw_headline")
+_SENTENCE_FIELDS = ("evidence_sentence",)
 MIN_CONTAINED_QUOTE = 20
 
 
@@ -64,39 +72,63 @@ def _key(text) -> str:
 
 
 def _link(signal: dict) -> str:
-    """The link the News & Signals page opens for this item."""
-    for f in ("resolved_source_url", "resolved_url", "source_url", "url"):
+    """The link the News & Signals page opens for this item: the first of the
+    dashboard's `sourceHref` chain, '' when it is not http(s)."""
+    for f in SOURCE_CHAIN:
         u = str(signal.get(f) or "").strip()
         if u:
             return u if u.lower().startswith(("http://", "https://")) else ""
     return ""
 
 
-def _news_links(news: dict) -> dict:
-    """Headline / evidence sentence -> (link, publisher) for the account's news."""
-    out: dict = {}
+def _news_links(news: dict, dead: set = frozenset()) -> dict:
+    """The account's news items with a live link, as (headlines, sentences):
+    each maps a normalised text to the {link: publisher} of the items that
+    carry it. A dead link is left out before anything else, so a second
+    copy of a headline with a live link is still found."""
+    headlines: dict = {}
+    sentences: dict = {}
     for s in news.get("signals") or []:
-        if not isinstance(s, dict) or not _link(s):
+        if not isinstance(s, dict):
             continue
-        for f in _NEWS_TEXT_FIELDS:
-            if _key(s.get(f)):
-                out.setdefault(_key(s.get(f)), (_link(s), str(s.get("source_publisher") or "")))
-    return out
+        url = _link(s)
+        if not url or url in dead:
+            continue
+        publisher = str(s.get("source_publisher") or "")
+        for fields, into in ((_HEADLINE_FIELDS, headlines), (_SENTENCE_FIELDS, sentences)):
+            for f in fields:
+                if _key(s.get(f)):
+                    into.setdefault(_key(s.get(f)), {}).setdefault(url, publisher)
+    return {"headlines": headlines, "sentences": sentences}
 
 
 def _find(links: dict, quote) -> tuple | None:
-    """The news item a quote came from: the same text, else the item whose
-    text contains it. The Opportunity Map trims what it quotes (a " | RNZ"
-    suffix dropped, "3,500" cut at the comma), so an exact match alone misses
-    them; a quote too short to identify an item is not matched by containment."""
+    """The (link, publisher) of the news item a quote came from, or None.
+
+    Tried in order, stopping at the first that matches anything: the same
+    headline, the same evidence sentence, a headline containing the quote, a
+    sentence containing it. The Opportunity Map trims what it quotes (a
+    " | RNZ" suffix dropped, "3,500" cut at the comma), so an exact match alone
+    misses them; a quote too short to identify an item is never matched by
+    containment. When the matches carry different links the quote is
+    ambiguous - its own article may have been gated or merged out of the
+    feed - and no link is given rather than a possibly wrong one."""
     q = _key(quote)
-    if not q:
+    if not q or not links:
         return None
-    if q in links:
-        return links[q]
-    if len(q) < MIN_CONTAINED_QUOTE:
-        return None
-    return next((v for k, v in links.items() if q in k), None)
+    heads, sents = links.get("headlines") or {}, links.get("sentences") or {}
+    stages = [lambda: [heads.get(q)], lambda: [sents.get(q)]]
+    if len(q) >= MIN_CONTAINED_QUOTE:
+        stages += [lambda: [v for k, v in heads.items() if q in k],
+                   lambda: [v for k, v in sents.items() if q in k]]
+    for stage in stages:
+        found: dict = {}
+        for hit in stage():
+            for url, publisher in (hit or {}).items():
+                found.setdefault(url, publisher)
+        if found:
+            return next(iter(found.items())) if len(found) == 1 else None
+    return None
 
 
 def _page(ev: dict) -> str:
@@ -122,9 +154,26 @@ def _evidence(play: dict, links: dict) -> dict | None:
             "source_url": url, "source_label": publisher, "page": _page(ev)}
 
 
-def _dead(db, links_by_account: dict) -> set:
-    """The links among these the link check found do not open (one query)."""
-    urls = sorted({u for links in links_by_account.values() for u, _ in links.values()})
+def _without_broken(db, news_by_account: dict) -> dict:
+    """The news with every link `link_checks` found broken removed, as the
+    dashboard serves it (`_strip_broken_links`). One lookup; when it fails
+    the news is used unchanged, as the dashboard does."""
+    try:
+        urls: set = set()
+        for n in news_by_account.values():
+            urls.update(link_checks.collect_urls(n))
+        broken = link_checks.broken_urls(db, urls)
+        return {a: link_checks.strip_broken(n, broken) for a, n in news_by_account.items()}
+    except Exception:
+        log.exception("link check lookup failed; My Accounts news links used unchanged")
+        return news_by_account
+
+
+def _unreachable(db, news_by_account: dict) -> set:
+    """The links `link_health` found do not open (the page's unreachable
+    list), among the ones these items would show. One query."""
+    urls = sorted({_link(s) for n in news_by_account.values() for s in n.get("signals") or []
+                   if isinstance(s, dict) and _link(s)})
     if not urls:
         return set()
     return {str(r["_id"]) for r in db[link_health.COLLECTION].find(
@@ -150,9 +199,9 @@ def rows(db, user: dict) -> list:
     news = widget_store.committed_many(db, ids, "news_signals_feed")
     news_data = {str(d["_id"]): _data(news.get(str(d["_id"])), d["name"], "news_signals_feed",
                                       "recent_news_signals") for d in docs}
-    links = {a: _news_links(n) for a, n in news_data.items()}
-    dead = _dead(db, links)
-    links = {a: {k: v for k, v in ls.items() if v[0] not in dead} for a, ls in links.items()}
+    checked = _without_broken(db, news_data)
+    dead = _unreachable(db, checked)
+    links = {a: _news_links(n, dead) for a, n in checked.items()}
     out = []
     for d in docs:
         a, name = str(d["_id"]), d["name"]
